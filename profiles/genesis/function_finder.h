@@ -49,7 +49,14 @@ bool function_finder_pops_return_unconditionally(const GenesisRom *rom, uint32_t
 bool function_finder_trap_handler(const GenesisRom *rom, unsigned trap_num,
                                   uint32_t *handler_out);
 
-/* Inline argument bytes after a TRAP #vec, from game.toml [[trap_inline]]:
- * the TOTAL length after the 2-byte opcode. A vector without an entry has 0.
+/* Inline argument bytes after the TRAP #vec at `pc` (the TRAP opcode's own
+ * address), from game.toml [[trap_inline]]: the TOTAL length after the 2-byte
+ * opcode, including any selector word. A vector without an entry has 0. For a
+ * selector entry the big-endian word at pc+2 is read from the ROM image
+ * (never from a listing) and indexes selector_bytes. Returns false when the
+ * selector is out of range or cannot be read; *len_out is then 0 and
+ * *selector_out (if non-NULL) holds the word read (0xFFFFFFFF if unreadable).
  * The codegen consumes the same answer, so discovery and emission agree. */
-uint32_t function_finder_trap_inline_len(const GameConfig *cfg, unsigned vec);
+bool function_finder_trap_inline_len(const GenesisRom *rom, const GameConfig *cfg,
+                                     uint32_t pc, unsigned vec, uint32_t *len_out,
+                                     uint32_t *selector_out);

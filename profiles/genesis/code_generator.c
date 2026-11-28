@@ -299,10 +299,18 @@ static int             s_all_func_count = 0;
 /* [[trap_inline]] config, set by codegen_emit (NULL = no inline skips). */
 static const GameConfig *s_trap_cfg = NULL;
 /* Inline bytes after the TRAP at `ins`: true with *cont = TRAP+2+len when the
- * site resumes past inline data (len > 0). */
-static bool trap_inline_continuation(const GameConfig *cfg, const M68KInstr *ins,
-                                     uint32_t *len, uint32_t *cont) {
-    uint32_t l = function_finder_trap_inline_len(cfg, (unsigned)(ins->imm32 & 0xF));
+ * site resumes past inline data (len > 0); *bad when the selector is out of
+ * range (a speculative site: emission aborts at run time). */
+static bool trap_inline_continuation(const GenesisRom *rom, const GameConfig *cfg,
+                                     const M68KInstr *ins, uint32_t *len,
+                                     uint32_t *cont, bool *bad) {
+    uint32_t l = 0;
+    *bad = false;
+    if (!function_finder_trap_inline_len(rom, cfg, ins->addr,
+                                         (unsigned)(ins->imm32 & 0xF), &l, NULL)) {
+        *bad = true;
+        l = 0;
+    }
     if (len) *len = l;
     if (cont) *cont = ins->addr + ins->byte_length + l;
     return l > 0;
@@ -1626,12 +1634,23 @@ static void scan_function(const GenesisRom *rom, uint32_t start_addr,
             case MN_TRAP: {
                 /* [[trap_inline]]: the handler resumes at TRAP+2+len; the
                  * inline bytes are data. Queue the continuation (labelled
-                 * below) instead of decoding them. */
-                uint32_t cont;
-                if (trap_inline_continuation(cfg, &instr, NULL, &cont)) {
+                 * below) instead of decoding them. A bad selector ends the
+                 * path; emission aborts there at run time. */
+                uint32_t cont; bool bad;
+                if (trap_inline_continuation(rom, cfg, &instr, NULL, &cont, &bad)) {
                     addrset_insert(&worklist, cont);
                     goto next_work;
                 }
+                if (bad && cfg && cfg->code_addr_count > 0 &&
+                        game_config_is_known_code(cfg, instr.addr)) {
+                    /* Same rule as discovery, for sites only this walk
+                     * reaches: fatal where code_addrs_file lists the site. */
+                    fprintf(stderr, "[Codegen] FATAL: TRAP #%u at $%06X: inline selector "
+                            "out of range for [[trap_inline]]\n",
+                            (unsigned)(instr.imm32 & 0xF), instr.addr);
+                    exit(1);
+                }
+                if (bad) goto next_work;
                 break;
             }
 
@@ -1684,8 +1703,8 @@ static void scan_function(const GenesisRom *rom, uint32_t start_addr,
             addrset_insert(labels, instr.target_addr);
         }
         if (instr.mnemonic == MN_TRAP) {
-            uint32_t cont;
-            if (trap_inline_continuation(cfg, &instr, NULL, &cont) &&
+            uint32_t cont; bool bad;
+            if (trap_inline_continuation(rom, cfg, &instr, NULL, &cont, &bad) &&
                     addrset_contains(instrs, cont))
                 addrset_insert(labels, cont);
         }
@@ -2180,8 +2199,19 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         unsigned trap_num = (unsigned)(instr->imm32 & 0xF);
         uint32_t handler;
         uint32_t trap_len = 0, trap_cont = 0;
-        bool trap_skip = trap_inline_continuation(s_trap_cfg, instr, &trap_len, &trap_cont);
+        bool trap_bad = false;
+        bool trap_skip = trap_inline_continuation(rom, s_trap_cfg, instr, &trap_len,
+                                                  &trap_cont, &trap_bad);
         bool trap_check = s_trap_cfg && s_trap_cfg->trap_inline_count > 0;
+        if (trap_bad) {
+            /* Only reachable at a site code_addrs_file does not list
+             * (discovery refuses a bad selector at a listed site): fail
+             * closed if it ever runs. */
+            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+            fprintf(f, "  trap_inline_bad_selector(0x%06Xu, %uu); return;\n", addr, trap_num);
+            *skip_until_label = true;
+            break;
+        }
         if (function_finder_trap_handler(rom, trap_num, &handler) &&
             func_is_known(handler)) {
             /* Cycles are charged by the per-instruction tail after this
@@ -4847,6 +4877,11 @@ static void emit_decls_preamble(FILE *f) {
                "          (unsigned)site, (unsigned)got, (unsigned)want);\n"
                "  fflush(stderr); abort();\n"
                "}\n");
+    fprintf(f, "static inline void trap_inline_bad_selector(uint32_t site, unsigned vec) {\n"
+               "  fprintf(stderr, \"[TRAP] trap_inline_bad_selector at $%%06X: TRAP #%%u selector out of range\\n\",\n"
+               "          (unsigned)site, vec);\n"
+               "  fflush(stderr); abort();\n"
+               "}\n");
     fprintf(f, "#ifndef GEN_TRAP_EXECUTED\n#define GEN_TRAP_EXECUTED(site, vec) ((void)0)\n#endif\n");
     }
     if (s_reverse_debug) {
@@ -5643,11 +5678,11 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                  * non-returning tail transfer above, so it does NOT fall
                  * through to the next instruction — treat it as a terminator
                  * here to suppress the boundary tail call. */
-                /* A TRAP with [[trap_inline]] bytes jumps to TRAP+2+len; it
-                 * never falls into its data. */
+                /* A TRAP with [[trap_inline]] bytes jumps to TRAP+2+len (or
+                 * aborts on a bad selector); it never falls into its data. */
                 if (!is_terminator && last_instr.mnemonic == MN_TRAP) {
-                    uint32_t cont;
-                    if (trap_inline_continuation(s_trap_cfg, &last_instr, NULL, &cont))
+                    uint32_t cont; bool bad;
+                    if (trap_inline_continuation(rom, s_trap_cfg, &last_instr, NULL, &cont, &bad) || bad)
                         is_terminator = true;
                 }
                 if (!is_terminator && m68k_is_call(&last_instr) &&
