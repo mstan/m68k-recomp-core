@@ -48,3 +48,8 @@ bool function_finder_pops_return_unconditionally(const GenesisRom *rom, uint32_t
  * that handler directly. Vectors into RAM or garbage return false. */
 bool function_finder_trap_handler(const GenesisRom *rom, unsigned trap_num,
                                   uint32_t *handler_out);
+
+/* Inline argument bytes after a TRAP #vec, from game.toml [[trap_inline]]:
+ * the TOTAL length after the 2-byte opcode. A vector without an entry has 0.
+ * The codegen consumes the same answer, so discovery and emission agree. */
+uint32_t function_finder_trap_inline_len(const GameConfig *cfg, unsigned vec);

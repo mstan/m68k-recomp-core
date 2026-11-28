@@ -296,6 +296,17 @@ static int             s_all_func_count = 0;
  * byte-identical vanilla). See game_config.h WsSite / the [[widescreen_site]]
  * TOML. This is the post-patch widening layer: the ROM is recompiled
  * unmodified and the widening lives entirely in the emitted C. */
+/* [[trap_inline]] config, set by codegen_emit (NULL = no inline skips). */
+static const GameConfig *s_trap_cfg = NULL;
+/* Inline bytes after the TRAP at `ins`: true with *cont = TRAP+2+len when the
+ * site resumes past inline data (len > 0). */
+static bool trap_inline_continuation(const GameConfig *cfg, const M68KInstr *ins,
+                                     uint32_t *len, uint32_t *cont) {
+    uint32_t l = function_finder_trap_inline_len(cfg, (unsigned)(ins->imm32 & 0xF));
+    if (len) *len = l;
+    if (cont) *cont = ins->addr + ins->byte_length + l;
+    return l > 0;
+}
 static const WsSite *s_ws_sites = NULL;
 static int           s_ws_site_count = 0;
 static const WsSite *ws_site_for(uint32_t addr) {
@@ -1608,6 +1619,18 @@ static void scan_function(const GenesisRom *rom, uint32_t start_addr,
                     addrset_insert(&worklist, instr.target_addr);
                 break;
 
+            case MN_TRAP: {
+                /* [[trap_inline]]: the handler resumes at TRAP+2+len; the
+                 * inline bytes are data. Queue the continuation (labelled
+                 * below) instead of decoding them. */
+                uint32_t cont;
+                if (trap_inline_continuation(cfg, &instr, NULL, &cont)) {
+                    addrset_insert(&worklist, cont);
+                    goto next_work;
+                }
+                break;
+            }
+
             case MN_BSR:
             case MN_JSR:
                 /* FunctionFinder's linear walk stops at computed JMPs, while
@@ -1655,6 +1678,12 @@ static void scan_function(const GenesisRom *rom, uint32_t start_addr,
              instr.mnemonic == MN_BRA || instr.mnemonic == MN_JMP) &&
              instr.has_target && addrset_contains(instrs, instr.target_addr)) {
             addrset_insert(labels, instr.target_addr);
+        }
+        if (instr.mnemonic == MN_TRAP) {
+            uint32_t cont;
+            if (trap_inline_continuation(cfg, &instr, NULL, &cont) &&
+                    addrset_contains(instrs, cont))
+                addrset_insert(labels, cont);
         }
     }
 
@@ -2146,11 +2175,19 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
          * vector, a blacklisted handler — still aborts loudly at runtime. */
         unsigned trap_num = (unsigned)(instr->imm32 & 0xF);
         uint32_t handler;
+        uint32_t trap_len = 0, trap_cont = 0;
+        bool trap_skip = trap_inline_continuation(s_trap_cfg, instr, &trap_len, &trap_cont);
+        bool trap_check = s_trap_cfg && s_trap_cfg->trap_inline_count > 0;
         if (function_finder_trap_handler(rom, trap_num, &handler) &&
             func_is_known(handler)) {
             /* Cycles are charged by the per-instruction tail after this
              * case, as for JSR; charging here too would double-count. */
-            fprintf(f, "  { /* TRAP #%u -> $%06X */\n", trap_num, handler);
+            fprintf(f, "  { /* TRAP #%u -> $%06X", trap_num, handler);
+            if (trap_check)
+                fprintf(f, "; inline %u bytes, resume $%06X", trap_len, trap_cont);
+            fprintf(f, " */\n");
+            if (trap_check)
+                fprintf(f, "    GEN_TRAP_EXECUTED(0x%06Xu, %uu);\n", addr, trap_num);
             fprintf(f, "    uint16_t _trap_sr = g_cpu.SR;\n");
             fprintf(f, "    uint32_t _trap_sp0 = g_cpu.A[7];\n");
             fprintf(f, "    g_cpu.A[7] -= 4; m68k_write32(g_cpu.A[7], 0x%06Xu); /* push PC */\n",
@@ -2202,8 +2239,23 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             fprintf(f, "      trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n", addr);
             fprintf(f, "      _trap_resume = 0u;\n");
             fprintf(f, "    }\n");
-            fprintf(f, "    (void)_trap_resume;\n");
+            if (trap_check)
+                fprintf(f, "    if (_trap_resume != 0x%06Xu) trap_resume_mismatch(0x%06Xu, _trap_resume, 0x%06Xu);\n",
+                        trap_cont, addr, trap_cont);
+            else
+                fprintf(f, "    (void)_trap_resume;\n");
             fprintf(f, "  }\n");
+            if (trap_skip) {
+                /* Continue past the inline bytes, never into them. */
+                if (addrset_contains(instrs, trap_cont)) {
+                    emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+                    fprintf(f, "  goto label_%06X; /* TRAP+2+%u */\n", trap_cont, trap_len);
+                } else {
+                    emit_split_tail_call(f, rom, "  ", trap_cont, *has_sp_adjust != 0,
+                                         estimate_cycles(instr));
+                }
+                *skip_until_label = true;
+            }
         } else {
             emit_cycle_accounting(f, "  ", estimate_cycles(instr));
             fprintf(f, "  m68k_trap_vector(0x%02Xu); return;\n", 0x20u + trap_num);
@@ -4763,6 +4815,16 @@ static void emit_decls_preamble(FILE *f) {
                "          (unsigned)((sp0 - sp) & 0xFFFFFFu), pending);\n"
                "  fflush(stderr); abort();\n"
                "}\n");
+    /* [[trap_inline]] helpers: only with a table, so a config without one
+     * generates exactly what it did before. */
+    if (s_trap_cfg && s_trap_cfg->trap_inline_count) {
+    fprintf(f, "static inline void trap_resume_mismatch(uint32_t site, uint32_t got, uint32_t want) {\n"
+               "  fprintf(stderr, \"[TRAP] trap_resume_mismatch at $%%06X: handler resumes at $%%06X, [[trap_inline]] says $%%06X\\n\",\n"
+               "          (unsigned)site, (unsigned)got, (unsigned)want);\n"
+               "  fflush(stderr); abort();\n"
+               "}\n");
+    fprintf(f, "#ifndef GEN_TRAP_EXECUTED\n#define GEN_TRAP_EXECUTED(site, vec) ((void)0)\n#endif\n");
+    }
     if (s_reverse_debug) {
         /* Pull in the reverse-debugger API: g_rdb_current_func extern
          * (Tier 1) and rdb_on_block inline fast path (Tier 2). Header
@@ -4932,6 +4994,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
     s_candidate_owner_count = 0;
     s_extra_seeds      = cfg ? cfg->extra_seeds      : NULL;
     s_extra_seed_count = cfg ? cfg->extra_seed_count : 0;
+    s_trap_cfg      = cfg;
     s_ws_sites      = cfg ? cfg->ws_sites      : NULL;
     s_ws_site_count = cfg ? cfg->ws_site_count : 0;
     if (s_ws_site_count)
@@ -5553,6 +5616,13 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                  * non-returning tail transfer above, so it does NOT fall
                  * through to the next instruction — treat it as a terminator
                  * here to suppress the boundary tail call. */
+                /* A TRAP with [[trap_inline]] bytes jumps to TRAP+2+len; it
+                 * never falls into its data. */
+                if (!is_terminator && last_instr.mnemonic == MN_TRAP) {
+                    uint32_t cont;
+                    if (trap_inline_continuation(s_trap_cfg, &last_instr, NULL, &cont))
+                        is_terminator = true;
+                }
                 if (!is_terminator && m68k_is_call(&last_instr) &&
                     last_instr.has_target &&
                     function_finder_pops_return_unconditionally(rom, last_instr.target_addr))
