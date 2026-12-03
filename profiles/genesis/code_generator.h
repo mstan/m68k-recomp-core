@@ -22,16 +22,28 @@
  * sgrdb_write* (Tier-1 reverse debugger) and writes g_rdb_current_func =
  * 0xXXXXXXu; at the entry of every func_XXXXXX. The runner must be built
  * with -DSONIC_REVERSE_DEBUG=ON for the symbols to resolve. When false,
- * emission is byte-for-byte identical to the pre-Tier-1 baseline (modulo
- * the split-TU restructuring: function bodies are unchanged, only their
- * distribution across files and g_split_sp_popped's static->extern linkage
- * differ).
+ * reverse-debugger callbacks and symbol references are omitted. Native image
+ * guards apply equally with and without reverse-debugger instrumentation.
  *
  * Output, written to out_dir/:
  *   <prefix>_decls.h        — shared includes + forward decls (#pragma once)
  *   <prefix>_part00.c ..    — GENESIS_SPLIT_PART_COUNT function-body TUs
  *   <prefix>_part{N-1}.c      (part00 also defines g_split_sp_popped)
  * plus out_dispatch_path (unchanged: the dispatch table TU). */
+/* Whole-function runtime contract: each canonical body (including alias and
+ * direct-call entries and yield replacements) requires
+ *   int recomp_native_code_matches(uint32_t start, uint32_t end);
+ *   void recomp_interpret_modified_code(uint32_t entry);
+ * Ranges are end-exclusive unions of decoded instruction bytes plus source
+ * dependencies of compile-time return-capture/TRAP specialization. The runner
+ * compares its verified original against the writable loaded image; a mismatch
+ * executes current bytes through its counted loose-A7/IRQ-aware interpreter,
+ * never through the same native dispatcher. No cartridge byte arrays are
+ * emitted for guards. This checks entries, not invalidation of a body already
+ * executing when an in-memory instruction changes; pre-Play mod publication
+ * precedes the first native entry. It does not restrict guest image writes.
+ * The explicit-PC operation/span APIs below keep their
+ * existing caller-owned current-byte guard contract. */
 bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                   const char *out_dir, const char *prefix,
                   const char *out_dispatch_path,
