@@ -296,8 +296,31 @@ static int             s_all_func_count = 0;
  * byte-identical vanilla). See game_config.h WsSite / the [[widescreen_site]]
  * TOML. This is the post-patch widening layer: the ROM is recompiled
  * unmodified and the widening lives entirely in the emitted C. */
+/* [[trap_inline]] config, set by codegen_emit (NULL = no inline skips). */
+static const GameConfig *s_trap_cfg = NULL;
+/* Inline bytes after the TRAP at `ins`: true with *cont = TRAP+2+len when the
+ * site resumes past inline data (len > 0); *bad when the selector is out of
+ * range (a speculative site: emission aborts at run time). */
+static bool trap_inline_continuation(const GenesisRom *rom, const GameConfig *cfg,
+                                     const M68KInstr *ins, uint32_t *len,
+                                     uint32_t *cont, bool *bad) {
+    uint32_t l = 0;
+    *bad = false;
+    if (!function_finder_trap_inline_len(rom, cfg, ins->addr,
+                                         (unsigned)(ins->imm32 & 0xF), &l, NULL)) {
+        *bad = true;
+        l = 0;
+    }
+    if (len) *len = l;
+    if (cont) *cont = ins->addr + ins->byte_length + l;
+    return l > 0;
+}
 static const WsSite *s_ws_sites = NULL;
 static int           s_ws_site_count = 0;
+/* TRAP return detection, set by codegen_emit from GameConfig
+ * trap_return_detect ([game] trap_return_detect = true, or any
+ * [[trap_inline]] entry). Off, every TRAP site is generated as before. */
+static bool          s_trap_detect = false;
 static const WsSite *ws_site_for(uint32_t addr) {
     for (int i = 0; i < s_ws_site_count; i++)
         if (s_ws_sites[i].addr == addr) return &s_ws_sites[i];
@@ -1608,6 +1631,29 @@ static void scan_function(const GenesisRom *rom, uint32_t start_addr,
                     addrset_insert(&worklist, instr.target_addr);
                 break;
 
+            case MN_TRAP: {
+                /* [[trap_inline]]: the handler resumes at TRAP+2+len; the
+                 * inline bytes are data. Queue the continuation (labelled
+                 * below) instead of decoding them. A bad selector ends the
+                 * path; emission aborts there at run time. */
+                uint32_t cont; bool bad;
+                if (trap_inline_continuation(rom, cfg, &instr, NULL, &cont, &bad)) {
+                    addrset_insert(&worklist, cont);
+                    goto next_work;
+                }
+                if (bad && cfg && cfg->code_addr_count > 0 &&
+                        game_config_is_known_code(cfg, instr.addr)) {
+                    /* Same rule as discovery, for sites only this walk
+                     * reaches: fatal where code_addrs_file lists the site. */
+                    fprintf(stderr, "[Codegen] FATAL: TRAP #%u at $%06X: inline selector "
+                            "out of range for [[trap_inline]]\n",
+                            (unsigned)(instr.imm32 & 0xF), instr.addr);
+                    exit(1);
+                }
+                if (bad) goto next_work;
+                break;
+            }
+
             case MN_BSR:
             case MN_JSR:
                 /* FunctionFinder's linear walk stops at computed JMPs, while
@@ -1655,6 +1701,12 @@ static void scan_function(const GenesisRom *rom, uint32_t start_addr,
              instr.mnemonic == MN_BRA || instr.mnemonic == MN_JMP) &&
              instr.has_target && addrset_contains(instrs, instr.target_addr)) {
             addrset_insert(labels, instr.target_addr);
+        }
+        if (instr.mnemonic == MN_TRAP) {
+            uint32_t cont; bool bad;
+            if (trap_inline_continuation(rom, cfg, &instr, NULL, &cont, &bad) &&
+                    addrset_contains(instrs, cont))
+                addrset_insert(labels, cont);
         }
     }
 
@@ -2146,21 +2198,116 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
          * vector, a blacklisted handler — still aborts loudly at runtime. */
         unsigned trap_num = (unsigned)(instr->imm32 & 0xF);
         uint32_t handler;
+        uint32_t trap_len = 0, trap_cont = 0;
+        bool trap_bad = false;
+        bool trap_skip = trap_inline_continuation(rom, s_trap_cfg, instr, &trap_len,
+                                                  &trap_cont, &trap_bad);
+        bool trap_check = s_trap_cfg && s_trap_cfg->trap_inline_count > 0;
+        if (trap_bad) {
+            /* Only reachable at a site code_addrs_file does not list
+             * (discovery refuses a bad selector at a listed site): fail
+             * closed if it ever runs. */
+            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+            fprintf(f, "  trap_inline_bad_selector(0x%06Xu, %uu); return;\n", addr, trap_num);
+            *skip_until_label = true;
+            break;
+        }
         if (function_finder_trap_handler(rom, trap_num, &handler) &&
             func_is_known(handler)) {
             /* Cycles are charged by the per-instruction tail after this
              * case, as for JSR; charging here too would double-count. */
-            fprintf(f, "  { /* TRAP #%u -> $%06X */\n", trap_num, handler);
+            fprintf(f, "  { /* TRAP #%u -> $%06X", trap_num, handler);
+            if (trap_check)
+                fprintf(f, "; inline %u bytes, resume $%06X", trap_len, trap_cont);
+            fprintf(f, " */\n");
+            if (trap_check)
+                fprintf(f, "    GEN_TRAP_EXECUTED(0x%06Xu, %uu);\n", addr, trap_num);
             fprintf(f, "    uint16_t _trap_sr = g_cpu.SR;\n");
+            if (s_trap_detect)
+                fprintf(f, "    uint32_t _trap_sp0 = g_cpu.A[7];\n");
             fprintf(f, "    g_cpu.A[7] -= 4; m68k_write32(g_cpu.A[7], 0x%06Xu); /* push PC */\n",
                     instr->addr + instr->byte_length);
             fprintf(f, "    g_cpu.A[7] -= 2; m68k_write16(g_cpu.A[7], _trap_sr); /* push SR */\n");
             fprintf(f, "    g_cpu.SR = (uint16_t)((_trap_sr | 0x2000u) & 0x7FFFu); /* S=1, T=0 */\n");
             fprintf(f, "    int _saved_split_sp_popped = g_split_sp_popped; g_split_sp_popped = 0;\n");
+            if (s_trap_detect) {
+                /* Generated code writes g_cpu.PC only in an RTE, so poison it:
+                 * if the handler leaves without an RTE, the rte path below cannot
+                 * reuse a PC written before this call. Each TRAP site restores
+                 * the PC it found once it has decided, so a nested TRAP's RTE
+                 * does not leave a real PC behind for this one. It does not
+                 * stop other writes during the call (an interpreter-floor
+                 * capsule); the resume check catches those. Inside any TRAP
+                 * handler g_cpu.PC reads 0xFFFFFFFF until then, which crash
+                 * reports and the watchdog show (diagnostic only). */
+                fprintf(f, "    uint32_t _trap_pc_saved = g_cpu.PC;\n");
+                fprintf(f, "    g_cpu.PC = 0xFFFFFFFFu; /* poisoned: only the handler's RTE writes a real PC */\n");
+            }
             fprintf(f, "    recomp_call_func(func_%06X);\n", handler);
             fprintf(f, "    g_split_sp_popped = _saved_split_sp_popped;\n");
-            fprintf(f, "    if (g_rte_pending) --g_rte_pending; /* consume the handler's RTE */\n");
+            if (!s_trap_detect) {
+                /* Off (no opt-in): the code this site generated before. */
+                fprintf(f, "    if (g_rte_pending) --g_rte_pending; /* consume the handler's RTE */\n");
+            } else {
+                /* Decide how the handler returned from A7 alone, BEFORE any guest
+                 * bus access: VInts are delivered only at fiber yields (bus
+                 * accesses, glue_sr_written) and the runner's VInt delivery zeroes
+                 * g_rte_pending. In this model a generated RTS never pops A7 (its
+                 * caller does), so:
+                 *   d == 0: an RTE popped the 6-byte frame. A generated RTE
+                 *           assigns g_rte_pending = 1 and writes g_cpu.PC. The
+                 *           signal is still pending if the handler itself ran
+                 *           the RTE, and already consumed if a helper it called
+                 *           dropped its own return address and ran it
+                 *           (`addq.l #4,sp; rte`): the helper's JSR wrapper
+                 *           takes the signal and returns. A PC that no RTE wrote
+                 *           (a stack-skip unwind that dropped the frame, which
+                 *           this site cannot resume faithfully) or more than one
+                 *           pending level fails closed. A skip unwind cannot
+                 *           reach d == 0 with more than one level pending:
+                 *           dropping the 6-byte frame plus k nested return slots
+                 *           sets floor((6+4k)/4) = k+1 and the k JSR wrappers
+                 *           consume k of them.
+                 *   d == 4: `addq.l #2,sp; rts` (flag-check traps): SR was
+                 *           dropped and the stacked PC is still on the stack; no
+                 *           RTE signal. Pop the PC here, as hardware's rts did.
+                 *   else:   the frame is not one this site can account for. */
+                fprintf(f, "    uint32_t _trap_d = (_trap_sp0 - g_cpu.A[7]) & 0xFFFFFFu;\n");
+                fprintf(f, "    uint32_t _trap_resume;\n");
+                fprintf(f, "    if (_trap_d == 0u) {\n");
+                fprintf(f, "      if (g_rte_pending > 1 || g_cpu.PC == 0xFFFFFFFFu) trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n",
+                        addr);
+                fprintf(f, "      g_rte_pending = 0; /* consume the handler's RTE */\n");
+                fprintf(f, "      _trap_resume = g_cpu.PC & 0xFFFFFFu;\n");
+                /* The RTE restored the stacked SR, which can lower the interrupt
+                 * mask: take a latched VInt here, as other SR-lowering
+                 * instructions do. g_rte_pending is already consumed. */
+                fprintf(f, "      glue_sr_written();\n");
+                fprintf(f, "    } else if (_trap_d == 4u && g_rte_pending == 0) {\n");
+                fprintf(f, "      _trap_resume = m68k_read32(g_cpu.A[7]) & 0xFFFFFFu; g_cpu.A[7] += 4; /* rts after dropping SR: pop PC */\n");
+                fprintf(f, "    } else {\n");
+                fprintf(f, "      trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n", addr);
+                fprintf(f, "      _trap_resume = 0u;\n");
+                fprintf(f, "    }\n");
+                fprintf(f, "    g_cpu.PC = _trap_pc_saved; /* this site's RTE PC is used up */\n");
+                if (trap_check)
+                    fprintf(f, "    if (_trap_resume != 0x%06Xu) trap_resume_mismatch(0x%06Xu, _trap_resume, 0x%06Xu);\n",
+                            trap_cont, addr, trap_cont);
+                else
+                    fprintf(f, "    (void)_trap_resume;\n");
+            }
             fprintf(f, "  }\n");
+            if (trap_skip) {
+                /* Continue past the inline bytes, never into them. */
+                if (addrset_contains(instrs, trap_cont)) {
+                    emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+                    fprintf(f, "  goto label_%06X; /* TRAP+2+%u */\n", trap_cont, trap_len);
+                } else {
+                    emit_split_tail_call(f, rom, "  ", trap_cont, *has_sp_adjust != 0,
+                                         estimate_cycles(instr));
+                }
+                *skip_until_label = true;
+            }
         } else {
             emit_cycle_accounting(f, "  ", estimate_cycles(instr));
             fprintf(f, "  m68k_trap_vector(0x%02Xu); return;\n", 0x20u + trap_num);
@@ -4712,6 +4859,31 @@ static void emit_decls_preamble(FILE *f) {
     fprintf(f, "#ifndef GEN_NATIVE_REGISTER_SPAN_READY\n#define GEN_NATIVE_REGISTER_SPAN_READY(cycles, count) (g_cycle_accumulator<g_vblank_threshold && (cycles)<g_vblank_threshold-g_cycle_accumulator)\n#endif\n");
     fprintf(f, "#include <stdio.h>\n");
     fprintf(f, "#include <stdlib.h>\n");
+    /* TRAP return checks (opt-in, fail closed). Static in the shared
+     * header so the runner needs no new symbols. */
+    if (s_trap_detect) {
+        fprintf(f, "static inline void trap_frame_mismatch(uint32_t site, uint32_t sp0, uint32_t sp, int pending) {\n"
+                   "  fprintf(stderr, \"[TRAP] trap_frame_mismatch at $%%06X: sp0=$%%06X sp=$%%06X d=%%u rte_pending=%%d\\n\",\n"
+                   "          (unsigned)site, (unsigned)(sp0 & 0xFFFFFFu), (unsigned)(sp & 0xFFFFFFu),\n"
+                   "          (unsigned)((sp0 - sp) & 0xFFFFFFu), pending);\n"
+                   "  fflush(stderr); abort();\n"
+                   "}\n");
+    }
+    /* [[trap_inline]] helpers: only with a table, so a config without one
+     * generates exactly what it did before. */
+    if (s_trap_cfg && s_trap_cfg->trap_inline_count) {
+    fprintf(f, "static inline void trap_resume_mismatch(uint32_t site, uint32_t got, uint32_t want) {\n"
+               "  fprintf(stderr, \"[TRAP] trap_resume_mismatch at $%%06X: handler resumes at $%%06X, [[trap_inline]] says $%%06X\\n\",\n"
+               "          (unsigned)site, (unsigned)got, (unsigned)want);\n"
+               "  fflush(stderr); abort();\n"
+               "}\n");
+    fprintf(f, "static inline void trap_inline_bad_selector(uint32_t site, unsigned vec) {\n"
+               "  fprintf(stderr, \"[TRAP] trap_inline_bad_selector at $%%06X: TRAP #%%u selector out of range\\n\",\n"
+               "          (unsigned)site, vec);\n"
+               "  fflush(stderr); abort();\n"
+               "}\n");
+    fprintf(f, "#ifndef GEN_TRAP_EXECUTED\n#define GEN_TRAP_EXECUTED(site, vec) ((void)0)\n#endif\n");
+    }
     if (s_reverse_debug) {
         /* Pull in the reverse-debugger API: g_rdb_current_func extern
          * (Tier 1) and rdb_on_block inline fast path (Tier 2). Header
@@ -4881,8 +5053,12 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
     s_candidate_owner_count = 0;
     s_extra_seeds      = cfg ? cfg->extra_seeds      : NULL;
     s_extra_seed_count = cfg ? cfg->extra_seed_count : 0;
+    s_trap_cfg      = cfg;
     s_ws_sites      = cfg ? cfg->ws_sites      : NULL;
     s_ws_site_count = cfg ? cfg->ws_site_count : 0;
+    /* A [[trap_inline]] table always implies detection (its resume check
+     * needs it), even from a config whose load reported an error. */
+    s_trap_detect   = cfg && (cfg->trap_return_detect || cfg->trap_inline_count > 0);
     if (s_ws_site_count)
         printf("[Codegen] [widescreen] %d injection sites armed (recompile-time)\n",
                s_ws_site_count);
@@ -5502,6 +5678,13 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                  * non-returning tail transfer above, so it does NOT fall
                  * through to the next instruction — treat it as a terminator
                  * here to suppress the boundary tail call. */
+                /* A TRAP with [[trap_inline]] bytes jumps to TRAP+2+len (or
+                 * aborts on a bad selector); it never falls into its data. */
+                if (!is_terminator && last_instr.mnemonic == MN_TRAP) {
+                    uint32_t cont; bool bad;
+                    if (trap_inline_continuation(rom, s_trap_cfg, &last_instr, NULL, &cont, &bad) || bad)
+                        is_terminator = true;
+                }
                 if (!is_terminator && m68k_is_call(&last_instr) &&
                     last_instr.has_target &&
                     function_finder_pops_return_unconditionally(rom, last_instr.target_addr))
