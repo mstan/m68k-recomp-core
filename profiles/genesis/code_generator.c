@@ -2203,11 +2203,14 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             if (s_trap_detect) {
                 /* Generated code writes g_cpu.PC only in an RTE, so poison it:
                  * if the handler leaves without an RTE, the rte path below cannot
-                 * reuse a PC written before this call. It does not stop a PC
-                 * written during the call (a nested TRAP's RTE, an
-                 * interpreter-floor capsule); the resume check catches those.
-                 * Inside any TRAP handler g_cpu.PC reads 0xFFFFFFFF until then,
-                 * which crash reports and the watchdog show (diagnostic only). */
+                 * reuse a PC written before this call. Each TRAP site restores
+                 * the PC it found once it has decided, so a nested TRAP's RTE
+                 * does not leave a real PC behind for this one. It does not
+                 * stop other writes during the call (an interpreter-floor
+                 * capsule); the resume check catches those. Inside any TRAP
+                 * handler g_cpu.PC reads 0xFFFFFFFF until then, which crash
+                 * reports and the watchdog show (diagnostic only). */
+                fprintf(f, "    uint32_t _trap_pc_saved = g_cpu.PC;\n");
                 fprintf(f, "    g_cpu.PC = 0xFFFFFFFFu; /* poisoned: only the handler's RTE writes a real PC */\n");
             }
             fprintf(f, "    recomp_call_func(func_%06X);\n", handler);
@@ -2221,14 +2224,20 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
                  * accesses, glue_sr_written) and the runner's VInt delivery zeroes
                  * g_rte_pending. In this model a generated RTS never pops A7 (its
                  * caller does), so:
-                 *   d == 0: the handler's RTE popped the 6-byte frame. A generated
-                 *           RTE assigns g_rte_pending = 1 and writes g_cpu.PC, so
-                 *           anything else (a stack-skip unwind that dropped the
-                 *           frame, which this site cannot resume faithfully) fails
-                 *           closed. A skip unwind cannot reach d == 0 with more
-                 *           than one level pending: dropping the 6-byte frame plus
-                 *           k nested return slots sets floor((6+4k)/4) = k+1 and
-                 *           the k JSR wrappers consume k of them.
+                 *   d == 0: an RTE popped the 6-byte frame. A generated RTE
+                 *           assigns g_rte_pending = 1 and writes g_cpu.PC. The
+                 *           signal is still pending if the handler itself ran
+                 *           the RTE, and already consumed if a helper it called
+                 *           dropped its own return address and ran it
+                 *           (`addq.l #4,sp; rte`): the helper's JSR wrapper
+                 *           takes the signal and returns. A PC that no RTE wrote
+                 *           (a stack-skip unwind that dropped the frame, which
+                 *           this site cannot resume faithfully) or more than one
+                 *           pending level fails closed. A skip unwind cannot
+                 *           reach d == 0 with more than one level pending:
+                 *           dropping the 6-byte frame plus k nested return slots
+                 *           sets floor((6+4k)/4) = k+1 and the k JSR wrappers
+                 *           consume k of them.
                  *   d == 4: `addq.l #2,sp; rts` (flag-check traps): SR was
                  *           dropped and the stacked PC is still on the stack; no
                  *           RTE signal. Pop the PC here, as hardware's rts did.
@@ -2236,7 +2245,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
                 fprintf(f, "    uint32_t _trap_d = (_trap_sp0 - g_cpu.A[7]) & 0xFFFFFFu;\n");
                 fprintf(f, "    uint32_t _trap_resume;\n");
                 fprintf(f, "    if (_trap_d == 0u) {\n");
-                fprintf(f, "      if (g_rte_pending != 1 || g_cpu.PC == 0xFFFFFFFFu) trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n",
+                fprintf(f, "      if (g_rte_pending > 1 || g_cpu.PC == 0xFFFFFFFFu) trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n",
                         addr);
                 fprintf(f, "      g_rte_pending = 0; /* consume the handler's RTE */\n");
                 fprintf(f, "      _trap_resume = g_cpu.PC & 0xFFFFFFu;\n");
@@ -2250,6 +2259,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
                 fprintf(f, "      trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n", addr);
                 fprintf(f, "      _trap_resume = 0u;\n");
                 fprintf(f, "    }\n");
+                fprintf(f, "    g_cpu.PC = _trap_pc_saved; /* this site's RTE PC is used up */\n");
                 if (trap_check)
                     fprintf(f, "    if (_trap_resume != 0x%06Xu) trap_resume_mismatch(0x%06Xu, _trap_resume, 0x%06Xu);\n",
                             trap_cont, addr, trap_cont);
