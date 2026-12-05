@@ -309,6 +309,10 @@ static bool trap_inline_continuation(const GameConfig *cfg, const M68KInstr *ins
 }
 static const WsSite *s_ws_sites = NULL;
 static int           s_ws_site_count = 0;
+/* TRAP return detection, set by codegen_emit from GameConfig
+ * trap_return_detect ([game] trap_return_detect = true, or any
+ * [[trap_inline]] entry). Off, every TRAP site is generated as before. */
+static bool          s_trap_detect = false;
 static const WsSite *ws_site_for(uint32_t addr) {
     for (int i = 0; i < s_ws_site_count; i++)
         if (s_ws_sites[i].addr == addr) return &s_ws_sites[i];
@@ -2189,61 +2193,69 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             if (trap_check)
                 fprintf(f, "    GEN_TRAP_EXECUTED(0x%06Xu, %uu);\n", addr, trap_num);
             fprintf(f, "    uint16_t _trap_sr = g_cpu.SR;\n");
-            fprintf(f, "    uint32_t _trap_sp0 = g_cpu.A[7];\n");
+            if (s_trap_detect)
+                fprintf(f, "    uint32_t _trap_sp0 = g_cpu.A[7];\n");
             fprintf(f, "    g_cpu.A[7] -= 4; m68k_write32(g_cpu.A[7], 0x%06Xu); /* push PC */\n",
                     instr->addr + instr->byte_length);
             fprintf(f, "    g_cpu.A[7] -= 2; m68k_write16(g_cpu.A[7], _trap_sr); /* push SR */\n");
             fprintf(f, "    g_cpu.SR = (uint16_t)((_trap_sr | 0x2000u) & 0x7FFFu); /* S=1, T=0 */\n");
             fprintf(f, "    int _saved_split_sp_popped = g_split_sp_popped; g_split_sp_popped = 0;\n");
-            /* Generated code writes g_cpu.PC only in an RTE, so poison it:
-             * if the handler leaves without an RTE, the rte path below cannot
-             * reuse a PC written before this call. It does not stop a PC
-             * written during the call (a nested TRAP's RTE, an
-             * interpreter-floor capsule); the resume check catches those.
-             * Inside any TRAP handler g_cpu.PC reads 0xFFFFFFFF until then,
-             * which crash reports and the watchdog show (diagnostic only). */
-            fprintf(f, "    g_cpu.PC = 0xFFFFFFFFu; /* poisoned: only the handler's RTE writes a real PC */\n");
+            if (s_trap_detect) {
+                /* Generated code writes g_cpu.PC only in an RTE, so poison it:
+                 * if the handler leaves without an RTE, the rte path below cannot
+                 * reuse a PC written before this call. It does not stop a PC
+                 * written during the call (a nested TRAP's RTE, an
+                 * interpreter-floor capsule); the resume check catches those.
+                 * Inside any TRAP handler g_cpu.PC reads 0xFFFFFFFF until then,
+                 * which crash reports and the watchdog show (diagnostic only). */
+                fprintf(f, "    g_cpu.PC = 0xFFFFFFFFu; /* poisoned: only the handler's RTE writes a real PC */\n");
+            }
             fprintf(f, "    recomp_call_func(func_%06X);\n", handler);
             fprintf(f, "    g_split_sp_popped = _saved_split_sp_popped;\n");
-            /* Decide how the handler returned from A7 alone, BEFORE any guest
-             * bus access: VInts are delivered only at fiber yields (bus
-             * accesses, glue_sr_written) and the runner's VInt delivery zeroes
-             * g_rte_pending. In this model a generated RTS never pops A7 (its
-             * caller does), so:
-             *   d == 0: the handler's RTE popped the 6-byte frame. A generated
-             *           RTE assigns g_rte_pending = 1 and writes g_cpu.PC, so
-             *           anything else (a stack-skip unwind that dropped the
-             *           frame, which this site cannot resume faithfully) fails
-             *           closed. A skip unwind cannot reach d == 0 with more
-             *           than one level pending: dropping the 6-byte frame plus
-             *           k nested return slots sets floor((6+4k)/4) = k+1 and
-             *           the k JSR wrappers consume k of them.
-             *   d == 4: `addq.l #2,sp; rts` (flag-check traps): SR was
-             *           dropped and the stacked PC is still on the stack; no
-             *           RTE signal. Pop the PC here, as hardware's rts did.
-             *   else:   the frame is not one this site can account for. */
-            fprintf(f, "    uint32_t _trap_d = (_trap_sp0 - g_cpu.A[7]) & 0xFFFFFFu;\n");
-            fprintf(f, "    uint32_t _trap_resume;\n");
-            fprintf(f, "    if (_trap_d == 0u) {\n");
-            fprintf(f, "      if (g_rte_pending != 1 || g_cpu.PC == 0xFFFFFFFFu) trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n",
-                    addr);
-            fprintf(f, "      g_rte_pending = 0; /* consume the handler's RTE */\n");
-            fprintf(f, "      _trap_resume = g_cpu.PC & 0xFFFFFFu;\n");
-            /* The RTE restored the stacked SR, which can lower the interrupt
-             * mask: take a latched VInt here, as other SR-lowering
-             * instructions do. g_rte_pending is already consumed. */
-            fprintf(f, "      glue_sr_written();\n");
-            fprintf(f, "    } else if (_trap_d == 4u && g_rte_pending == 0) {\n");
-            fprintf(f, "      _trap_resume = m68k_read32(g_cpu.A[7]) & 0xFFFFFFu; g_cpu.A[7] += 4; /* rts after dropping SR: pop PC */\n");
-            fprintf(f, "    } else {\n");
-            fprintf(f, "      trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n", addr);
-            fprintf(f, "      _trap_resume = 0u;\n");
-            fprintf(f, "    }\n");
-            if (trap_check)
-                fprintf(f, "    if (_trap_resume != 0x%06Xu) trap_resume_mismatch(0x%06Xu, _trap_resume, 0x%06Xu);\n",
-                        trap_cont, addr, trap_cont);
-            else
-                fprintf(f, "    (void)_trap_resume;\n");
+            if (!s_trap_detect) {
+                /* Off (no opt-in): the code this site generated before. */
+                fprintf(f, "    if (g_rte_pending) --g_rte_pending; /* consume the handler's RTE */\n");
+            } else {
+                /* Decide how the handler returned from A7 alone, BEFORE any guest
+                 * bus access: VInts are delivered only at fiber yields (bus
+                 * accesses, glue_sr_written) and the runner's VInt delivery zeroes
+                 * g_rte_pending. In this model a generated RTS never pops A7 (its
+                 * caller does), so:
+                 *   d == 0: the handler's RTE popped the 6-byte frame. A generated
+                 *           RTE assigns g_rte_pending = 1 and writes g_cpu.PC, so
+                 *           anything else (a stack-skip unwind that dropped the
+                 *           frame, which this site cannot resume faithfully) fails
+                 *           closed. A skip unwind cannot reach d == 0 with more
+                 *           than one level pending: dropping the 6-byte frame plus
+                 *           k nested return slots sets floor((6+4k)/4) = k+1 and
+                 *           the k JSR wrappers consume k of them.
+                 *   d == 4: `addq.l #2,sp; rts` (flag-check traps): SR was
+                 *           dropped and the stacked PC is still on the stack; no
+                 *           RTE signal. Pop the PC here, as hardware's rts did.
+                 *   else:   the frame is not one this site can account for. */
+                fprintf(f, "    uint32_t _trap_d = (_trap_sp0 - g_cpu.A[7]) & 0xFFFFFFu;\n");
+                fprintf(f, "    uint32_t _trap_resume;\n");
+                fprintf(f, "    if (_trap_d == 0u) {\n");
+                fprintf(f, "      if (g_rte_pending != 1 || g_cpu.PC == 0xFFFFFFFFu) trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n",
+                        addr);
+                fprintf(f, "      g_rte_pending = 0; /* consume the handler's RTE */\n");
+                fprintf(f, "      _trap_resume = g_cpu.PC & 0xFFFFFFu;\n");
+                /* The RTE restored the stacked SR, which can lower the interrupt
+                 * mask: take a latched VInt here, as other SR-lowering
+                 * instructions do. g_rte_pending is already consumed. */
+                fprintf(f, "      glue_sr_written();\n");
+                fprintf(f, "    } else if (_trap_d == 4u && g_rte_pending == 0) {\n");
+                fprintf(f, "      _trap_resume = m68k_read32(g_cpu.A[7]) & 0xFFFFFFu; g_cpu.A[7] += 4; /* rts after dropping SR: pop PC */\n");
+                fprintf(f, "    } else {\n");
+                fprintf(f, "      trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n", addr);
+                fprintf(f, "      _trap_resume = 0u;\n");
+                fprintf(f, "    }\n");
+                if (trap_check)
+                    fprintf(f, "    if (_trap_resume != 0x%06Xu) trap_resume_mismatch(0x%06Xu, _trap_resume, 0x%06Xu);\n",
+                            trap_cont, addr, trap_cont);
+                else
+                    fprintf(f, "    (void)_trap_resume;\n");
+            }
             fprintf(f, "  }\n");
             if (trap_skip) {
                 /* Continue past the inline bytes, never into them. */
@@ -4807,14 +4819,16 @@ static void emit_decls_preamble(FILE *f) {
     fprintf(f, "#ifndef GEN_NATIVE_REGISTER_SPAN_READY\n#define GEN_NATIVE_REGISTER_SPAN_READY(cycles, count) (g_cycle_accumulator<g_vblank_threshold && (cycles)<g_vblank_threshold-g_cycle_accumulator)\n#endif\n");
     fprintf(f, "#include <stdio.h>\n");
     fprintf(f, "#include <stdlib.h>\n");
-    /* TRAP return checks (always on, fail closed). Static in the shared
+    /* TRAP return checks (opt-in, fail closed). Static in the shared
      * header so the runner needs no new symbols. */
-    fprintf(f, "static inline void trap_frame_mismatch(uint32_t site, uint32_t sp0, uint32_t sp, int pending) {\n"
-               "  fprintf(stderr, \"[TRAP] trap_frame_mismatch at $%%06X: sp0=$%%06X sp=$%%06X d=%%u rte_pending=%%d\\n\",\n"
-               "          (unsigned)site, (unsigned)(sp0 & 0xFFFFFFu), (unsigned)(sp & 0xFFFFFFu),\n"
-               "          (unsigned)((sp0 - sp) & 0xFFFFFFu), pending);\n"
-               "  fflush(stderr); abort();\n"
-               "}\n");
+    if (s_trap_detect) {
+        fprintf(f, "static inline void trap_frame_mismatch(uint32_t site, uint32_t sp0, uint32_t sp, int pending) {\n"
+                   "  fprintf(stderr, \"[TRAP] trap_frame_mismatch at $%%06X: sp0=$%%06X sp=$%%06X d=%%u rte_pending=%%d\\n\",\n"
+                   "          (unsigned)site, (unsigned)(sp0 & 0xFFFFFFu), (unsigned)(sp & 0xFFFFFFu),\n"
+                   "          (unsigned)((sp0 - sp) & 0xFFFFFFu), pending);\n"
+                   "  fflush(stderr); abort();\n"
+                   "}\n");
+    }
     /* [[trap_inline]] helpers: only with a table, so a config without one
      * generates exactly what it did before. */
     if (s_trap_cfg && s_trap_cfg->trap_inline_count) {
@@ -4997,6 +5011,9 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
     s_trap_cfg      = cfg;
     s_ws_sites      = cfg ? cfg->ws_sites      : NULL;
     s_ws_site_count = cfg ? cfg->ws_site_count : 0;
+    /* A [[trap_inline]] table always implies detection (its resume check
+     * needs it), even from a config whose load reported an error. */
+    s_trap_detect   = cfg && (cfg->trap_return_detect || cfg->trap_inline_count > 0);
     if (s_ws_site_count)
         printf("[Codegen] [widescreen] %d injection sites armed (recompile-time)\n",
                s_ws_site_count);
