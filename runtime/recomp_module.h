@@ -3,8 +3,9 @@
  * loaded at a fixed address. The consumer validates a body against the live
  * bytes (extent + FNV-1a 64) before running it, and owns RecompModuleState.
  * The consumer's recomp_module_runtime.h defines GEN_MODULE_ENTER,
- * GEN_MODULE_STEP, GEN_MODULE_EXCEPTION, GEN_MODULE_RTE, GEN_MODULE_RESUME
- * and GEN_MODULE_STOP; see code_generator.h. */
+ * GEN_MODULE_STEP, GEN_MODULE_EXCEPTION, GEN_MODULE_RTE, GEN_MODULE_RESUME,
+ * GEN_MODULE_STOP, GEN_MODULE_RTS, GEN_MODULE_RETURNED and
+ * GEN_MODULE_CONTINUE; see code_generator.h. */
 #ifndef RECOMP_MODULE_H
 #define RECOMP_MODULE_H
 #include <stdint.h>

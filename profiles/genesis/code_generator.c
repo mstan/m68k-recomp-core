@@ -2181,6 +2181,15 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
          * callee with a PROVEN capturing exit (the path-local byte count
          * decides whether that exit ran), or one that explicitly skips
          * stack through ADDQ/SUBQ (SMPS stop-track), may consume the slot. */
+        if (s_module) {
+            /* Module mode follows the guest stack: the return address the
+             * guest really left there becomes PC, and the caller verifies it
+             * (GEN_MODULE_RETURNED). */
+            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+            fprintf(f, "  GEN_MODULE_RTS(); return;\n");
+            *skip_until_label = true;
+            break;
+        }
         if (*has_sp_adjust
                 && (s_func_explicit_sp_skip
                     || m68k_return_capture_has_capturing_exit(rom, func_addr))) {
@@ -2395,7 +2404,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
          * object's restored code pointer, not by linear fall-through). Without
          * this the recompiled caller runs ret_addr a frame early, corrupting
          * the object's state machine (e.g. the AIZ MonkeyDude body). */
-        if (instr->has_target &&
+        if (!s_module && instr->has_target &&
             function_finder_pops_return_unconditionally(rom, instr->target_addr)) {
             fprintf(f, "  recomp_push_return(0x%06Xu); /* JSR push (callee captures return) */\n",
                     ret_addr);
@@ -2454,11 +2463,13 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             /* A split prologue may return with a rebuilt frame below the JSR
              * slot. Infer consumed returns only from forward whole-slot motion,
              * never unsigned underflow or a rounded partial-slot adjustment. */
+            if (!s_module) {
             fprintf(f, "  { uint32_t _tail_sp = g_cpu.A[7];\n");
             fprintf(f, "    if (_tail_sp >= _jsr_slot_sp_%06X &&\n", addr);
             fprintf(f, "        ((_tail_sp - _jsr_slot_sp_%06X) %% 4u) == 0) {\n", addr);
             fprintf(f, "      int _tail_k = (int)((_tail_sp - _jsr_slot_sp_%06X) / 4u);\n", addr);
             fprintf(f, "      if (_tail_k >= 2) { g_cpu.A[7] += 4u; g_rte_pending = _tail_k; } } }\n");
+            }
         } else {
             codegen_diag_record(CGD_TODO_DYNAMIC_JSR_UNSUPPORTED, addr,
                                 instr->words[0], instr->mnemonic,
@@ -2466,6 +2477,15 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             fprintf(f, "  /* TODO: dynamic JSR/BSR EA %d/%d */\n", mode, reg);
         }
 
+        if (s_module) {
+            /* The callee's RTS left the guest's real return address in PC.
+             * Anything but ret_addr (a rewritten, replaced or skipped return
+             * slot) continues at that PC from the consumer's top level. */
+            fprintf(f, "  GEN_MODULE_RETURNED(0x%06Xu);\n", ret_addr);
+            if (!addrset_contains(instrs, ret_addr))
+                fprintf(f, "  GEN_MODULE_CONTINUE(0x%06Xu); /* not in this body */\n", ret_addr);
+            break;
+        }
         /* A normal callee leaves this wrapper's return slot in place. A nested
          * skip-return may consume it before unwinding its generated C frames,
          * leaving A7 at slot_sp + 4; that is also valid and the wrapper must
@@ -5694,6 +5714,15 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                 addrset_contains(&instrs, next_pc)) {
                 addrset_insert(&labels, next_pc);
                 fprintf(f_func, "  goto label_%06X;\n", next_pc);
+            } else if (s_module && !skip_until_label && j + 1 < instrs.count &&
+                       instrs.addrs[j + 1] != next_pc) {
+                /* Linear flow must never fall into the next emitted
+                 * instruction when that is not the next guest instruction. */
+                if (addrset_contains(&instrs, next_pc)) {
+                    addrset_insert(&labels, next_pc);
+                    fprintf(f_func, "  goto label_%06X;\n", next_pc);
+                } else
+                    fprintf(f_func, "  GEN_MODULE_CONTINUE(0x%06Xu); /* not in this body */\n", next_pc);
             }
         }
 
@@ -5722,7 +5751,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                  * non-returning tail transfer above, so it does NOT fall
                  * through to the next instruction — treat it as a terminator
                  * here to suppress the boundary tail call. */
-                if (!is_terminator && m68k_is_call(&last_instr) &&
+                if (!s_module && !is_terminator && m68k_is_call(&last_instr) &&
                     last_instr.has_target &&
                     function_finder_pops_return_unconditionally(rom, last_instr.target_addr))
                     is_terminator = true;
@@ -5735,6 +5764,10 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                         addrset_contains(&all_funcs, fall_through)) {
                         emit_split_tail_call(f_func, rom,"  ", fall_through, has_sp_adjust != 0,
                                              -1);
+                    } else if (s_module) {
+                        /* Never return to the caller without a guest RTS. */
+                        fprintf(f_func, "  GEN_MODULE_CONTINUE(0x%06Xu); /* not in this body */\n",
+                                fall_through);
                     }
                 }
             }

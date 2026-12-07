@@ -55,6 +55,12 @@ void codegen_set_dump_functions_path(const char *path);
  *     GEN_MODULE_EXCEPTION(vector, return_pc, cycles), GEN_MODULE_RTE(),
  *     GEN_MODULE_RESUME() and GEN_MODULE_STOP(sr, next_pc): the consumer runs
  *     them at its own top level, never nested;
+ *   - returns follow the guest stack: RTS is GEN_MODULE_RTS() (pop the guest
+ *     return address into PC); every JSR/BSR pushes, calls and then runs
+ *     GEN_MODULE_RETURNED(return_pc), which continues only when the guest
+ *     returned exactly there (a rewritten, replaced or skipped return slot
+ *     leaves for the consumer's top level at the real PC); linear flow into
+ *     an instruction the body does not hold is GEN_MODULE_CONTINUE(pc);
  *   - the decls header includes recomp_module.h (record types; the consumer
  *     supplies recomp_module_runtime.h with the hooks and the call
  *     machinery: recomp_call_func, recomp_call_addr, call_by_address ...);
