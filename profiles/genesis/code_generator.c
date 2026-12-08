@@ -401,6 +401,42 @@ static int ws_emit_addmem_wrap(FILE *f, const WsSite *site, uint32_t addr,
  * disasm label set, to read off heuristic misses (T\H) and false positives
  * (H\T) without per-entry provenance plumbing. */
 static const char *s_dump_functions_path = NULL;
+/* Function symbol stem: "func_" for cartridges, <prefix>func_ in module mode. */
+static const char *s_fn = "func_";
+static char s_fn_buffer[96];
+static bool s_module = false;
+static uint32_t s_module_base = 0, s_module_size = 0;
+static int s_part_count = GENESIS_SPLIT_PART_COUNT;
+static const char *s_module_code_map;
+void codegen_set_module_code_map(const char *path) { s_module_code_map = path; }
+void codegen_set_module(const char *symbol_prefix, uint32_t base, uint32_t size,
+                        int parts) {
+    snprintf(s_fn_buffer, sizeof s_fn_buffer, "%sfunc_", symbol_prefix ? symbol_prefix : "");
+    s_fn = s_fn_buffer;
+    s_module = true;
+    s_module_base = base;
+    s_module_size = size;
+    s_part_count = parts < 1 ? 1 : parts > GENESIS_SPLIT_PART_COUNT
+                 ? GENESIS_SPLIT_PART_COUNT : parts;
+}
+/* Module mode: every instruction of every body is a resume point. One owner
+ * per PC (the lowest body address) keeps the table a function. */
+typedef struct { uint32_t pc, owner; int body; } ModuleResume;
+static ModuleResume *s_resume;
+static int s_resume_count, s_resume_capacity;
+static void module_resume_add(uint32_t pc, uint32_t owner, int body) {
+    if (s_resume_count == s_resume_capacity) {
+        s_resume_capacity = s_resume_capacity ? s_resume_capacity * 2 : 4096;
+        s_resume = (ModuleResume *)realloc(s_resume, (size_t)s_resume_capacity * sizeof *s_resume);
+        if (!s_resume) { fprintf(stderr, "codegen: out of memory\n"); exit(1); }
+    }
+    s_resume[s_resume_count++] = (ModuleResume){pc, owner, body};
+}
+static int module_resume_compare(const void *a, const void *b) {
+    const ModuleResume *x = (const ModuleResume *)a, *y = (const ModuleResume *)b;
+    if (x->pc != y->pc) return x->pc < y->pc ? -1 : 1;
+    return x->owner < y->owner ? -1 : x->owner > y->owner;
+}
 static uint32_t   *s_candidate_owners = NULL;
 static int         s_candidate_owner_count = 0;
 void codegen_set_dump_functions_path(const char *path) {
@@ -1127,6 +1163,10 @@ static void emit_cycle_accounting(FILE *f, const char *indent, int cycles)
 {
     if (cycles < 0)
         return;
+    if (s_module) {
+        fprintf(f, "%sGEN_CY(%d);\n", indent, cycles);
+        return;
+    }
     fprintf(f, "%sg_native_insn_count++; g_cycle_accumulator += %d;"
                " g_audio_cycle_counter += %d;"
                " if (g_cycle_accumulator >= g_vblank_threshold)"
@@ -1140,16 +1180,36 @@ static bool func_is_known(uint32_t addr);
 
 /* Discovery may promote an external/RAM target into the function table.
  * Membership alone cannot bypass live RAM trampoline/stub resolution. */
+/* Module mode: guarded extent of each canonical function body. */
+typedef struct { uint32_t entry, begin, end; } ModuleExtent;
+static ModuleExtent *s_extents;
+static int s_extent_count, s_extent_capacity;
+static void module_extent_set(uint32_t entry, uint32_t begin, uint32_t end) {
+    if (s_extent_count == s_extent_capacity) {
+        s_extent_capacity = s_extent_capacity ? s_extent_capacity * 2 : 1024;
+        s_extents = (ModuleExtent *)realloc(s_extents, (size_t)s_extent_capacity * sizeof *s_extents);
+        if (!s_extents) { fprintf(stderr, "codegen: out of memory\n"); exit(1); }
+    }
+    s_extents[s_extent_count++] = (ModuleExtent){entry, begin, end};
+}
+static void module_extent_get(uint32_t entry, uint32_t *begin, uint32_t *end) {
+    for (int i = 0; i < s_extent_count; i++)
+        if (s_extents[i].entry == entry) { *begin = s_extents[i].begin; *end = s_extents[i].end; return; }
+    *begin = *end = entry;
+}
+static void module_extent_reset(void) { free(s_extents); s_extents = NULL; s_extent_count = s_extent_capacity = 0; }
+
 static bool func_is_native_rom(const GenesisRom *rom,uint32_t addr)
 {
     return rom && rom->rom_data && !rom->read8_override && rom->rom_size>=2 &&
-           !(addr&1u) && addr<=rom->rom_size-2u && func_is_known(addr);
+           !(addr&1u) && addr<=rom->rom_size-2u && func_is_known(addr) &&
+           (!s_module || (addr>=s_module_base && addr-s_module_base<s_module_size));
 }
 
 static void emit_static_tail_target(FILE *f,const GenesisRom *rom,const char *indent,uint32_t addr)
 {
     if(func_is_native_rom(rom,addr))
-        fprintf(f,"%sRECOMP_TAIL_NATIVE(0x%06Xu,func_%06X);\n",indent,addr,addr);
+        fprintf(f,"%sRECOMP_TAIL_NATIVE(0x%06Xu,%s%06X);\n",indent,addr,s_fn,addr);
     else fprintf(f,"%srecomp_tail_call(0x%06Xu);\n",indent,addr);
 }
 
@@ -1549,6 +1609,13 @@ static void scan_function(const GenesisRom *rom, uint32_t start_addr,
     while (worklist.count > 0) {
         uint32_t pc = worklist.addrs[--worklist.count];
 
+        /* Module mode: bytes outside the image are not this module's code.
+         * Flow there leaves the module (the runtime dispatches it). */
+        if (s_module && (pc < s_module_base || pc - s_module_base >= s_module_size)) {
+            if (extern_targets) addrset_insert(extern_targets, pc);
+            continue;
+        }
+
         /* Don't follow addresses that belong to another function */
         if (pc != start_addr &&
             addr_belongs_to_other_function(pc, start_addr, sorted_funcs, nfuncs)) {
@@ -1576,6 +1643,10 @@ static void scan_function(const GenesisRom *rom, uint32_t start_addr,
 
             M68KInstr instr;
             if (!m68k_decode(rom, pc, &instr)) break;
+            /* Module mode: an instruction must lie wholly inside the image. */
+            if (s_module && (pc < s_module_base ||
+                             pc - s_module_base + (uint32_t)instr.byte_length > s_module_size))
+                break;
 
             /* The decoder is intentionally permissive; legality is the proof
              * that a speculative CFG path is still code.  The finder already
@@ -1969,6 +2040,50 @@ static int estimate_cycles(const M68KInstr *instr)
     return cost;
 }
 
+/* Module mode charges the data-dependent costs the consumer's counted floor
+ * charges (Sega CD runner/cd/m68k_floor.c), where the nominal table pins one
+ * policy value: Bcc untaken 8 (.S) / 12 (.W); DBcc condition true 12, counter
+ * expired 14; Scc Dn false 4; register-count shifts base + 2 * (Dn & 63). The
+ * taken/true/loop paths already carry the nominal (taken) cost. */
+static bool module_shift_count_register(const M68KInstr *instr)
+{
+    switch (instr->mnemonic) {
+    case MN_LSL: case MN_LSR: case MN_ASL: case MN_ASR:
+    case MN_ROL: case MN_ROR: case MN_ROXL: case MN_ROXR:
+        return !instr->mem_shift && ((instr->words[0] >> 5) & 1);
+    default:
+        return false;
+    }
+}
+static void module_capture_cost_operands(FILE *f, const M68KInstr *instr)
+{
+    if (module_shift_count_register(instr))
+        fprintf(f, "  uint32_t _sc%06X = g_cpu.D[%d] & 63u;\n", instr->addr, instr->src_ea & 7);
+}
+static bool module_emit_fallthrough_cost(FILE *f, const M68KInstr *instr)
+{
+    switch (instr->mnemonic) {
+    case MN_JSR:
+    case MN_BSR:
+        return true;   /* charged before the call */
+    case MN_Bcc:
+        if (!instr->has_target) return false;
+        fprintf(f, "  GEN_CY(%d);\n", instr->word_count == 1 ? 8 : 12);
+        return true;
+    case MN_DBcc:
+        fprintf(f, "  GEN_CY((%s) ? 12 : 14);\n", bcc_cond_expr((instr->words[0] >> 8) & 0xF));
+        return true;
+    case MN_Scc:
+        if ((instr->src_ea >> 3) & 7) return false;
+        fprintf(f, "  GEN_CY((%s) ? 6 : 4);\n", bcc_cond_expr((instr->words[0] >> 8) & 0xF));
+        return true;
+    default:
+        if (!module_shift_count_register(instr)) return false;
+        fprintf(f, "  GEN_CY(%du + 2u * _sc%06X);\n", instr->size == M68K_SIZE_L ? 8 : 6, instr->addr);
+        return true;
+    }
+}
+
 /* emit_mem_shift — the 68K memory shift/rotate forms (opcode size field == 11,
  * instr->mem_shift set by the decoder). These always shift a single 16-bit
  * memory operand by exactly 1 bit; the destination EA is in src_ea. Emitted as
@@ -2118,6 +2233,15 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
          * callee with a PROVEN capturing exit (the path-local byte count
          * decides whether that exit ran), or one that explicitly skips
          * stack through ADDQ/SUBQ (SMPS stop-track), may consume the slot. */
+        if (s_module) {
+            /* Module mode follows the guest stack: the return address the
+             * guest really left there becomes PC, and the caller verifies it
+             * (GEN_MODULE_RETURNED). */
+            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+            fprintf(f, "  GEN_MODULE_RTS(); return;\n");
+            *skip_until_label = true;
+            break;
+        }
         if (*has_sp_adjust
                 && (s_func_explicit_sp_skip
                     || m68k_return_capture_has_capturing_exit(rom, func_addr))) {
@@ -2146,6 +2270,13 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
          * and replaced with the simpler original: `g_rte_pending = 1; return;`
          * The manual `g_cpu.SR = saved_sr` restore in glue_service_vblank would then
          * need to be reinstated as the sole SR restore mechanism. */
+        if (s_module) {
+            /* Exceptions run at the consumer's top level; RTE resumes there. */
+            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+            fprintf(f, "  GEN_MODULE_RTE(); return;\n");
+            *skip_until_label = true;
+            break;
+        }
         fprintf(f, "  g_cpu.SR = (uint16_t)m68k_read16(g_cpu.A[7]); g_cpu.A[7] += 2; /* RTE: pop SR */\n");
         fprintf(f, "  g_cpu.PC = m68k_read32(g_cpu.A[7]);            g_cpu.A[7] += 4; /* RTE: pop PC */\n");
         emit_cycle_accounting(f, "  ", estimate_cycles(instr));
@@ -2167,6 +2298,13 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
          * the codegen instr set. So we yield and return, matching the
          * prior (comment-only) emission's control-flow shape but adding
          * real SR + yield semantics. */
+        if (s_module) {
+            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+            fprintf(f, "  GEN_MODULE_STOP(0x%04Xu, 0x%06Xu); return;\n",
+                    (unsigned)(instr->imm32 & 0xFFFFu), addr + instr->byte_length);
+            *skip_until_label = true;
+            break;
+        }
         fprintf(f, "  g_cpu.SR = (uint16_t)0x%04Xu;\n",
                 (unsigned)(instr->imm32 & 0xFFFFu));
         emit_cycle_accounting(f, "  ", estimate_cycles(instr));
@@ -2203,16 +2341,21 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         bool trap_skip = trap_inline_continuation(rom, s_trap_cfg, instr, &trap_len,
                                                   &trap_cont, &trap_bad);
         bool trap_check = s_trap_cfg && s_trap_cfg->trap_inline_count > 0;
-        if (trap_bad) {
+        if (trap_bad && !s_module) {
             /* Only reachable at a site code_addrs_file does not list
              * (discovery refuses a bad selector at a listed site): fail
-             * closed if it ever runs. */
+             * closed if it ever runs. Module mode raises the real exception
+             * (GEN_MODULE_EXCEPTION below), as without [[trap_inline]]. */
             emit_cycle_accounting(f, "  ", estimate_cycles(instr));
             fprintf(f, "  trap_inline_bad_selector(0x%06Xu, %uu); return;\n", addr, trap_num);
             *skip_until_label = true;
             break;
         }
-        if (function_finder_trap_handler(rom, trap_num, &handler) &&
+        if (s_module) {
+            fprintf(f, "  GEN_MODULE_EXCEPTION(%uu, 0x%06Xu, 34u); return;\n",
+                    0x20u + trap_num, instr->addr + instr->byte_length);
+            *skip_until_label = true;
+        } else if (function_finder_trap_handler(rom, trap_num, &handler) &&
             func_is_known(handler)) {
             /* Cycles are charged by the per-instruction tail after this
              * case, as for JSR; charging here too would double-count. */
@@ -2243,7 +2386,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
                 fprintf(f, "    uint32_t _trap_pc_saved = g_cpu.PC;\n");
                 fprintf(f, "    g_cpu.PC = 0xFFFFFFFFu; /* poisoned: only the handler's RTE writes a real PC */\n");
             }
-            fprintf(f, "    recomp_call_func(func_%06X);\n", handler);
+            fprintf(f, "    recomp_call_func(%s%06X);\n", s_fn, handler);
             fprintf(f, "    g_split_sp_popped = _saved_split_sp_popped;\n");
             if (!s_trap_detect) {
                 /* Off (no opt-in): the code this site generated before. */
@@ -2321,6 +2464,10 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         /* Vector 7 — only fires when V is set. Falls through otherwise. */
         fprintf(f, "  if (g_cpu.SR & %s) {\n", SR_V);
         emit_cycle_accounting(f, "    ", estimate_cycles(instr));
+        if (s_module)
+            fprintf(f, "    GEN_MODULE_EXCEPTION(7u, 0x%06Xu, 30u); return;\n",
+                    addr + instr->byte_length);
+        else
         fprintf(f, "    m68k_trap_vector(7u); return;\n");
         fprintf(f, "  }\n");
         break;
@@ -2334,6 +2481,9 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         fprintf(f, "    g_cpu.SR = (uint16_t)((g_cpu.SR & 0xFF00u) | (_ccrw & 0x00FFu)); }\n");
         fprintf(f, "  g_cpu.PC = m68k_read32(g_cpu.A[7]); g_cpu.A[7] += 4;\n");
         emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+        if (s_module)
+            fprintf(f, "  GEN_MODULE_RESUME(); return; /* RTR */\n");
+        else
         fprintf(f, "  g_rte_pending = 1; return; /* RTR */\n");
         *skip_until_label = true;
         break;
@@ -2353,7 +2503,13 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
     /* ------------------------------------------------------------------ */
     case MN_ILLEGAL:
         /* 0x4AFC, A-line, F-line — runtime picks the right vector. */
-        emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+        if (!s_module)
+            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+        if (s_module) {
+            unsigned top = (unsigned)instr->words[0] >> 12;
+            fprintf(f, "  GEN_MODULE_EXCEPTION(%uu, 0x%06Xu, 34u); return;\n",
+                    top == 10u ? 10u : top == 15u ? 11u : 4u, addr);
+        } else
         fprintf(f, "  m68k_illegal_trap(0x%06Xu, 0x%04Xu); return;\n",
                 addr, (unsigned)instr->words[0]);
         *skip_until_label = true;
@@ -2396,19 +2552,22 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
          * object's restored code pointer, not by linear fall-through). Without
          * this the recompiled caller runs ret_addr a frame early, corrupting
          * the object's state machine (e.g. the AIZ MonkeyDude body). */
-        if (instr->has_target &&
+        if (!s_module && instr->has_target &&
             function_finder_pops_return_unconditionally(rom, instr->target_addr)) {
             fprintf(f, "  recomp_push_return(0x%06Xu); /* JSR push (callee captures return) */\n",
                     ret_addr);
+            if (s_module)
+                emit_cycle_accounting(f, "  ", estimate_cycles(instr));
             fprintf(f, "  { int _saved_split_sp_popped = g_split_sp_popped; g_split_sp_popped = 0;\n");
             if (func_is_native_rom(rom,instr->target_addr))
-                fprintf(f, "    RECOMP_CALL_NATIVE(func_%06X);\n", instr->target_addr);
+                fprintf(f, "    RECOMP_CALL_NATIVE(%s%06X);\n", s_fn, instr->target_addr);
             else
                 fprintf(f, "    recomp_call_addr(0x%06Xu);\n", instr->target_addr);
             fprintf(f, "    g_split_sp_popped = _saved_split_sp_popped;\n");
             fprintf(f, "  }\n");
             fprintf(f, "  g_rte_pending = 0; /* callee captured our return; handled here */\n");
-            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+            if (!s_module)
+                emit_cycle_accounting(f, "  ", estimate_cycles(instr));
             fprintf(f, "  return; /* callee captured return addr: no pop, no fall-through */\n");
             *skip_until_label = true;
             break;
@@ -2420,11 +2579,15 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         fprintf(f, "  uint32_t _jsr_pre_sp_%06X = g_cpu.A[7];\n", addr);
         fprintf(f, "  recomp_push_return(0x%06Xu); /* JSR push */\n", ret_addr);
         fprintf(f, "  uint32_t _jsr_slot_sp_%06X = g_cpu.A[7];\n", addr);
+        /* Module mode charges the call before the callee runs: a callee can
+         * be abandoned at an instruction boundary, dropping this C frame. */
+        if (s_module)
+            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
 
         if (instr->has_target) {
             fprintf(f, "  { int _saved_split_sp_popped = g_split_sp_popped; g_split_sp_popped = 0;\n");
             if (func_is_native_rom(rom,bsr_target))
-                fprintf(f, "    RECOMP_CALL_NATIVE(func_%06X);\n", bsr_target);
+                fprintf(f, "    RECOMP_CALL_NATIVE(%s%06X);\n", s_fn, bsr_target);
             else
                 fprintf(f, "    recomp_call_addr(0x%06Xu); /* JSR target not in func table */\n",
                         bsr_target);
@@ -2448,11 +2611,13 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             /* A split prologue may return with a rebuilt frame below the JSR
              * slot. Infer consumed returns only from forward whole-slot motion,
              * never unsigned underflow or a rounded partial-slot adjustment. */
+            if (!s_module) {
             fprintf(f, "  { uint32_t _tail_sp = g_cpu.A[7];\n");
             fprintf(f, "    if (_tail_sp >= _jsr_slot_sp_%06X &&\n", addr);
             fprintf(f, "        ((_tail_sp - _jsr_slot_sp_%06X) %% 4u) == 0) {\n", addr);
             fprintf(f, "      int _tail_k = (int)((_tail_sp - _jsr_slot_sp_%06X) / 4u);\n", addr);
             fprintf(f, "      if (_tail_k >= 2) { g_cpu.A[7] += 4u; g_rte_pending = _tail_k; } } }\n");
+            }
         } else {
             codegen_diag_record(CGD_TODO_DYNAMIC_JSR_UNSUPPORTED, addr,
                                 instr->words[0], instr->mnemonic,
@@ -2460,6 +2625,15 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             fprintf(f, "  /* TODO: dynamic JSR/BSR EA %d/%d */\n", mode, reg);
         }
 
+        if (s_module) {
+            /* The callee's RTS left the guest's real return address in PC.
+             * Anything but ret_addr (a rewritten, replaced or skipped return
+             * slot) continues at that PC from the consumer's top level. */
+            fprintf(f, "  GEN_MODULE_RETURNED(0x%06Xu);\n", ret_addr);
+            if (!addrset_contains(instrs, ret_addr))
+                fprintf(f, "  GEN_MODULE_CONTINUE(0x%06Xu); /* not in this body */\n", ret_addr);
+            break;
+        }
         /* A normal callee leaves this wrapper's return slot in place. A nested
          * skip-return may consume it before unwinding its generated C frames,
          * leaving A7 at slot_sp + 4; that is also valid and the wrapper must
@@ -2494,7 +2668,8 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
          * pop keeps A7 in sync with hardware. Consume one skipped return
          * slot; additional skipped slots continue through outer callers. */
         fprintf(f, "  if (g_rte_pending) { --g_rte_pending;\n");
-        emit_cycle_accounting(f, "    ", estimate_cycles(instr));
+        if (!s_module)
+            emit_cycle_accounting(f, "    ", estimate_cycles(instr));
         fprintf(f, "    return; } /* RTE/skip propagation (pre-pop) */\n");
         fprintf(f,
                 "  if (g_cpu.A[7] != (uint32_t)(_jsr_slot_sp_%06X + 4u))\n"
@@ -3622,6 +3797,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         int dreg = instr->reg;
         char tmp2[32], zero[192];
         if(step_runtime)snprintf(zero,sizeof zero,"m68k_step_exception(ctx,5,g_cpu.PC,%u); return;",38u+step_operand_cost((unsigned)instr->src_ea,false));
+        else if(s_module)snprintf(zero,sizeof zero,"GEN_MODULE_EXCEPTION(5u, 0x%06Xu, %uu); return;",addr+instr->byte_length,38u+step_operand_cost((unsigned)instr->src_ea,false));
         else snprintf(zero,sizeof zero,"g_cpu.PC=0x%06Xu; m68k_trap_vector(5u); return;",addr);
         snprintf(tmp2, sizeof(tmp2), "_tv%06X", addr);
         emit_ea_load(f, instr, instr->src_ea, M68K_SIZE_W, &er, tmp2, src_expr);
@@ -3649,6 +3825,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         int dreg = instr->reg;
         char tmp2[32], zero[192];
         if(step_runtime)snprintf(zero,sizeof zero,"m68k_step_exception(ctx,5,g_cpu.PC,%u); return;",38u+step_operand_cost((unsigned)instr->src_ea,false));
+        else if(s_module)snprintf(zero,sizeof zero,"GEN_MODULE_EXCEPTION(5u, 0x%06Xu, %uu); return;",addr+instr->byte_length,38u+step_operand_cost((unsigned)instr->src_ea,false));
         else snprintf(zero,sizeof zero,"g_cpu.PC=0x%06Xu; m68k_trap_vector(5u); return;",addr);
         snprintf(tmp2, sizeof(tmp2), "_tv%06X", addr);
         emit_ea_load(f, instr, instr->src_ea, M68K_SIZE_W, &er, tmp2, src_expr);
@@ -3981,12 +4158,25 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             "    int16_t _val   = (int16_t)g_cpu.D[%d];\n"
             "    if (_val < 0)        { g_cpu.SR |= %s;\n",
             src_expr, dn, SR_N);
-        emit_cycle_accounting(f, "      ", estimate_cycles(instr));
+        unsigned chk_trap = 40u + step_operand_cost((unsigned)instr->src_ea, false);
+        if (!s_module)
+            emit_cycle_accounting(f, "      ", estimate_cycles(instr));
+        if (s_module)
+            fprintf(f,
+                "      GEN_MODULE_EXCEPTION(6u, 0x%06Xu, %uu); return; }\n"
+                "    if (_val > _bound)   { g_cpu.SR &= ~%s;\n",
+                addr + instr->byte_length, chk_trap, SR_N);
+        else
         fprintf(f,
             "      m68k_trap_vector(6u); return; }\n"
             "    if (_val > _bound)   { g_cpu.SR &= ~%s;\n",
             SR_N);
-        emit_cycle_accounting(f, "      ", estimate_cycles(instr));
+        if (!s_module)
+            emit_cycle_accounting(f, "      ", estimate_cycles(instr));
+        if (s_module)
+            fprintf(f, "      GEN_MODULE_EXCEPTION(6u, 0x%06Xu, %uu); return; }\n  }\n",
+                    addr + instr->byte_length, chk_trap);
+        else
         fprintf(f,
             "      m68k_trap_vector(6u); return; }\n"
             "  }\n");
@@ -4853,6 +5043,16 @@ static void emit_decls_preamble(FILE *f) {
     fprintf(f, " * Shared includes + forward decls for the split <prefix>_partNN.c\n");
     fprintf(f, " * translation units (see cmake/GenesisRecompGenerated.cmake). */\n");
     fprintf(f, "#include \"genesis_runtime.h\"\n");
+    if (s_module) {
+        /* recomp_module.h: record types and the consumer's module hooks. */
+        fprintf(f, "#include \"recomp_module.h\"\n");
+        fprintf(f, "extern const RecompModule %smodule;\n", s_fn);
+        fprintf(f, "#define GEN_MODULE (&%smodule)\n", s_fn);
+        /* One instruction retired: count, charge, check the slice. */
+        fprintf(f, "#define GEN_CY(n) do { g_native_insn_count++; g_cycle_accumulator += (n); "
+                   "if (g_cycle_accumulator >= g_vblank_threshold) glue_check_vblank(); "
+                   "GEN_COSIM_TICK(n); } while (0)\n");
+    }
     fprintf(f, "#ifndef RECOMP_CALL_NATIVE\n#define RECOMP_CALL_NATIVE(fn) recomp_call_func(fn)\n#endif\n");
     fprintf(f, "#ifndef RECOMP_TAIL_NATIVE\n#define RECOMP_TAIL_NATIVE(addr,fn) recomp_tail_call(addr)\n#endif\n");
     fprintf(f, "#ifndef GEN_NATIVE_SPAN_RETIRED\n#define GEN_NATIVE_SPAN_RETIRED() ((void)0)\n#endif\n");
@@ -4999,7 +5199,7 @@ static bool part_buf_callgraph(FILE **parts,const AddrSet *functions,const uint3
         }
     }
     if(edge_count>1)qsort(edges,edge_count,sizeof*edges,part_edge_compare);
-    size_t limit=total/(size_t)GENESIS_SPLIT_PART_COUNT*6u/5u;
+    size_t limit=total/(size_t)s_part_count*6u/5u;
     for(size_t e=0;e<edge_count;++e){
         int a=part_root(parent,edges[e].from),z=part_root(parent,edges[e].to);
         if(a!=z && sizes[a]+sizes[z]<=limit){parent[z]=a;sizes[a]+=sizes[z];}
@@ -5011,12 +5211,12 @@ static bool part_buf_callgraph(FILE **parts,const AddrSet *functions,const uint3
     size_t loads[GENESIS_SPLIT_PART_COUNT]={0};unsigned together=0;
     for(size_t e=0;e<edge_count;++e)if(part_root(parent,edges[e].from)==part_root(parent,edges[e].to))++together;
     for(int g=0;g<group_count;++g){
-        unsigned bucket=0;for(unsigned p=1;p<GENESIS_SPLIT_PART_COUNT;++p)if(loads[p]<loads[bucket])bucket=p;
+        unsigned bucket=0;for(unsigned p=1;p<(unsigned)s_part_count;++p)if(loads[p]<loads[bucket])bucket=p;
         for(int n=head[groups[g].root];n>=0;n=next[n])if(s_part_bufs[n].size)
             fwrite(s_part_bufs[n].data,1,s_part_bufs[n].size,parts[bucket]);
         loads[bucket]+=groups[g].size;
     }
-    printf("[Codegen] Native callgraph: %zu edges, %u clustered, %d bounded groups across %u parts\n",edge_count,together,group_count,GENESIS_SPLIT_PART_COUNT);
+    printf("[Codegen] Native callgraph: %zu edges, %u clustered, %d bounded groups across %u parts\n",edge_count,together,group_count,(unsigned)s_part_count);
     ready=true;
 done:
     free(parent);free(head);free(next);free(sizes);free(groups);free(edges);return ready;
@@ -5085,7 +5285,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
     FILE *f_parts[GENESIS_SPLIT_PART_COUNT] = {0};
     char part_path[GENESIS_SPLIT_PART_COUNT][1024];
     bool parts_ok = true;
-    for (int k = 0; k < GENESIS_SPLIT_PART_COUNT; k++) {
+    for (int k = 0; k < s_part_count; k++) {
         snprintf(part_path[k], sizeof(part_path[k]), "%s/%s_part%02d.c",
                  out_dir, prefix, k);
         f_parts[k] = m68k_fopen(part_path[k], "w");
@@ -5100,12 +5300,12 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
     }
 
     emit_decls_preamble(f_header);
-    for (int k = 0; k < GENESIS_SPLIT_PART_COUNT; k++) {
+    for (int k = 0; k < s_part_count; k++) {
         fprintf(f_parts[k],
                 "/* %s_part%02d.c — AUTO-GENERATED by GenesisRecomp. DO NOT EDIT. */\n",
                 prefix, k);
         fprintf(f_parts[k], "#include \"%s_decls.h\"\n\n", prefix);
-        if (k == 0) {
+        if (k == 0 && !s_module) {
             fprintf(f_parts[k],
                 "/* The one file-scope definition for the extern declared in\n"
                 " * %s_decls.h — every other split TU links against this. */\n"
@@ -5180,6 +5380,8 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         for (int i = 0; i < extern_targets.count; i++) {
             uint32_t a = extern_targets.addrs[i];
             if (addrset_contains(&all_funcs, a)) continue;
+            /* Module mode: never promote an address outside the image. */
+            if (s_module && (a < s_module_base || a - s_module_base >= s_module_size)) continue;
             if (game_config_is_blacklisted(cfg, a)) {
                 skipped_blacklist++;
                 continue;
@@ -5258,7 +5460,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
     /* Forward declarations, written to the shared header so every part TU
      * can see every function regardless of which bucket it lands in. */
     for (int i = 0; i < all_funcs.count; i++)
-        fprintf(f_header, "void func_%06X(void);\n", all_funcs.addrs[i]);
+        fprintf(f_header, "void %s%06X(void);\n", s_fn, all_funcs.addrs[i]);
     /* Alias-group host bodies (func_body_%06X) are external too, so
      * bucketing never needs to keep a canonical host and its thin
      * func_%06X wrappers in the same part file. No-op when the game has
@@ -5269,8 +5471,8 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         int group_count = 0;
         for (int a = 0; a < all_funcs.count; a++)
             if (entry_owners[a] == all_funcs.addrs[i]) group_count++;
-        if (group_count > 1)
-            fprintf(f_header, "void func_body_%06X(uint32_t _entry);\n", all_funcs.addrs[i]);
+        if (group_count > 1 || s_module)
+            fprintf(f_header, "void %sbody_%06X(uint32_t _entry);\n", s_fn, all_funcs.addrs[i]);
     }
     fprintf(f_header, "\n");
     fclose(f_header);
@@ -5286,6 +5488,8 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         for (int a = 0; a < all_funcs.count; a++)
             if (entry_owners[a] == func_addr) group_count++;
         bool has_aliases = group_count > 1;
+        /* Module bodies are resumable at every instruction. */
+        bool shared_body = has_aliases || s_module;
 
         /* Buffer this function's full emission (through both possible exit
          * points below) so its exact byte size is known before deciding
@@ -5377,18 +5581,39 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         bool entry_not_first = (instrs.count > 0 && instrs.addrs[0] != func_addr);
         if (entry_not_first)
             addrset_insert(&labels, func_addr);
+        int module_body = -1;
+        if (s_module) {
+            module_body = s_extent_count;
+            for (int j = 0; j < instrs.count; j++) {
+                addrset_insert(&labels, instrs.addrs[j]);
+                module_resume_add(instrs.addrs[j], func_addr, module_body);
+            }
+        }
 
-        if (has_aliases)
+        if (shared_body)
             /* External (not static): forward-declared in the shared header
              * so bucketing can place this host and its thin func_%06X
              * wrappers in different part files without an atomicity
              * constraint. */
-            fprintf(f_func, "void func_body_%06X(uint32_t _entry) {\n",
-                    func_addr);
+            fprintf(f_func, "void %sbody_%06X(uint32_t _entry) {\n",
+                    s_fn, func_addr);
         else
-            fprintf(f_func, "void func_%06X(void) {\n", func_addr);
+            fprintf(f_func, "void %s%06X(void) {\n", s_fn, func_addr);
+        if (s_module) {
+            /* The guarded extent is every instruction this body can run. */
+            uint32_t begin = func_addr, end = func_addr;
+            if (instrs.count > 0) {
+                M68KInstr last;
+                begin = instrs.addrs[0];
+                end = instrs.addrs[instrs.count - 1] + 2u;
+                if (m68k_decode(rom, instrs.addrs[instrs.count - 1], &last))
+                    end = instrs.addrs[instrs.count - 1] + last.byte_length;
+            }
+            module_extent_set(func_addr, begin, end);
+            fprintf(f_func, "  GEN_MODULE_ENTER(%d, _entry);\n", module_body);
+        }
         if (s_reverse_debug) {
-            if (has_aliases) {
+            if (shared_body) {
                 fprintf(f_func, "  g_rdb_current_func = _entry;\n");
                 fprintf(f_func, "  rdb_on_block(_entry);\n");
             } else {
@@ -5456,7 +5681,9 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         }
 
         /* TEMPORARY debug counters for VBla chain tracing */
-        if (func_addr == 0x000B64)
+        if (s_module)
+            ; /* cartridge-only diagnostics */
+        else if (func_addr == 0x000B64)
             fprintf(f_func, "  g_dbg_b64_count++;\n");
         else if (func_addr == 0x000B5E)
             fprintf(f_func, "  g_dbg_b5e_count++;\n");
@@ -5485,10 +5712,12 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
          *      func_003384, and (by inspection) virtually every other
          *      Genesis disasm port. Detecting the shape statically means
          *      we don't need a per-game cfg directive for any future port. */
-        bool yield_via_cfg = (!has_aliases && cfg->vblank_yield_addr &&
+        /* Module mode keeps the guest's own wait loop: its runtime services
+         * interrupts at instruction boundaries rather than at a frame yield. */
+        bool yield_via_cfg = (!s_module && !has_aliases && cfg->vblank_yield_addr &&
                               func_addr == cfg->vblank_yield_addr);
         bool yield_via_pattern = false;
-        if (!has_aliases && !yield_via_cfg && instrs.count == 4) {
+        if (!s_module && !has_aliases && !yield_via_cfg && instrs.count == 4) {
             M68KInstr di[4];
             bool ok = true;
             for (int k = 0; k < 4 && ok; k++) {
@@ -5524,7 +5753,13 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
             continue;
         }
 
-        if (has_aliases) {
+        if (s_module) {
+            fprintf(f_func, "  switch (_entry) {\n");
+            for (int j = 0; j < instrs.count; j++)
+                fprintf(f_func, "    case 0x%06Xu: goto label_%06X;\n",
+                        instrs.addrs[j], instrs.addrs[j]);
+            fprintf(f_func, "    default: return;\n  }\n");
+        } else if (has_aliases) {
             fprintf(f_func, "  switch (_entry) {\n");
             for (int a = 0; a < all_funcs.count; a++) {
                 uint32_t entry = all_funcs.addrs[a];
@@ -5612,7 +5847,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
              *   Sonic 2 BuildSprites_P2 ($016A7A):
              *       tst.w (Hint_flag).w
              *       bne.s BuildSprites_P2 */
-            if (j + 1 < instrs.count && instr.mnemonic == MN_TST) {
+            if (!s_module && j + 1 < instrs.count && instr.mnemonic == MN_TST) {
                 M68KInstr next;
                 if (m68k_decode(rom, instrs.addrs[j + 1], &next) &&
                     next.mnemonic == MN_Bcc &&
@@ -5622,9 +5857,14 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                 }
             }
 
-            fprintf(f_func, "  /* $%06X */\n", pc);
+            if (s_module)
+                fprintf(f_func, "  GEN_MODULE_STEP(0x%06Xu);\n", pc);
+            else
+                fprintf(f_func, "  /* $%06X */\n", pc);
             if (s_reverse_debug)
                 fprintf(f_func, "  rdb_on_insn(0x%06Xu);\n", pc);
+            if (s_module)
+                module_capture_cost_operands(f_func, &instr);
             emit_instr(f_func, rom, &instr, &instrs, &skip_until_label, &has_sp_adjust,
                        name, func_addr, false);
 
@@ -5636,7 +5876,8 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
              * matching the interpreter's interrupt-driven behavior. */
             {
                 int cyc = estimate_cycles(&instr);
-                emit_cycle_accounting(f_func, "  ", cyc);
+                if (!s_module || !module_emit_fallthrough_cost(f_func, &instr))
+                    emit_cycle_accounting(f_func, "  ", cyc);
             }
 
             /* Two valid entry streams can overlap in ROM. Sorted emission
@@ -5650,6 +5891,15 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                 addrset_contains(&instrs, next_pc)) {
                 addrset_insert(&labels, next_pc);
                 fprintf(f_func, "  goto label_%06X;\n", next_pc);
+            } else if (s_module && !skip_until_label && j + 1 < instrs.count &&
+                       instrs.addrs[j + 1] != next_pc) {
+                /* Linear flow must never fall into the next emitted
+                 * instruction when that is not the next guest instruction. */
+                if (addrset_contains(&instrs, next_pc)) {
+                    addrset_insert(&labels, next_pc);
+                    fprintf(f_func, "  goto label_%06X;\n", next_pc);
+                } else
+                    fprintf(f_func, "  GEN_MODULE_CONTINUE(0x%06Xu); /* not in this body */\n", next_pc);
             }
         }
 
@@ -5685,7 +5935,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                     if (trap_inline_continuation(rom, s_trap_cfg, &last_instr, NULL, &cont, &bad) || bad)
                         is_terminator = true;
                 }
-                if (!is_terminator && m68k_is_call(&last_instr) &&
+                if (!s_module && !is_terminator && m68k_is_call(&last_instr) &&
                     last_instr.has_target &&
                     function_finder_pops_return_unconditionally(rom, last_instr.target_addr))
                     is_terminator = true;
@@ -5698,6 +5948,10 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                         addrset_contains(&all_funcs, fall_through)) {
                         emit_split_tail_call(f_func, rom,"  ", fall_through, has_sp_adjust != 0,
                                              -1);
+                    } else if (s_module) {
+                        /* Never return to the caller without a guest RTS. */
+                        fprintf(f_func, "  GEN_MODULE_CONTINUE(0x%06Xu); /* not in this body */\n",
+                                fall_through);
                     }
                 }
             }
@@ -5705,7 +5959,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
 
         fprintf(f_func, "}\n\n");
 
-        if (has_aliases) {
+        if (shared_body) {
             /* Thin dispatchable wrappers preserve every original entry while
              * sharing one host CFG/body. No wrapper changes the host extent. */
             for (int a = 0; a < all_funcs.count; a++) {
@@ -5715,8 +5969,8 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                 if (alias_name)
                     fprintf(f_func, "/* %s */\n", alias_name);
                 fprintf(f_func,
-                        "void func_%06X(void) { func_body_%06X(0x%06Xu); }\n",
-                        entry, func_addr, entry);
+                        "void %s%06X(void) { %sbody_%06X(0x%06Xu); }\n",
+                        s_fn, entry, s_fn, func_addr, entry);
             }
             fprintf(f_func, "\n");
         }
@@ -5734,7 +5988,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         size_t total_size = 0;
         for (int i = 0; i < s_part_buf_count; i++)
             total_size += s_part_bufs[i].size;
-        size_t target_per_part = total_size / (size_t)GENESIS_SPLIT_PART_COUNT;
+        size_t target_per_part = total_size / (size_t)s_part_count;
 
         int    cur_part      = 0;
         size_t cur_part_size = 0;
@@ -5742,7 +5996,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
             if (s_part_bufs[i].size && s_part_bufs[i].data)
                 fwrite(s_part_bufs[i].data, 1, s_part_bufs[i].size, f_parts[cur_part]);
             cur_part_size += s_part_bufs[i].size;
-            if (cur_part_size >= target_per_part && cur_part < GENESIS_SPLIT_PART_COUNT - 1) {
+            if (cur_part_size >= target_per_part && cur_part < s_part_count - 1) {
                 cur_part++;
                 cur_part_size = 0;
             }
@@ -5750,8 +6004,70 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         }
         part_buf_reset();
 
-        for (int k = 0; k < GENESIS_SPLIT_PART_COUNT; k++)
+        for (int k = 0; k < s_part_count; k++)
             fclose(f_parts[k]);
+    }
+
+    if (s_module) {
+        /* Body table: owner, guarded extent and its FNV-1a 64; resume table:
+         * every instruction PC with its one owning body. */
+        fprintf(f_dispatch, "/* Module tables — AUTO-GENERATED by GenesisRecomp. DO NOT EDIT. */\n");
+        fprintf(f_dispatch, "#include \"genesis_runtime.h\"\n#include \"recomp_module.h\"\n\n");
+        for (int i = 0; i < s_extent_count; i++)
+            fprintf(f_dispatch, "void %sbody_%06X(uint32_t);\n", s_fn, s_extents[i].entry);
+        fprintf(f_dispatch, "\nstatic const RecompModuleBody s_bodies[] = {\n");
+        for (int i = 0; i < s_extent_count; i++) {
+            uint64_t hash = UINT64_C(14695981039346656037);
+            for (uint32_t a = s_extents[i].begin; a < s_extents[i].end; a++)
+                hash = (hash ^ rom_read8(rom, a)) * UINT64_C(1099511628211);
+            fprintf(f_dispatch, "  { 0x%06Xu, 0x%06Xu, 0x%06Xu, UINT64_C(0x%016llX) },\n",
+                    s_extents[i].entry, s_extents[i].begin, s_extents[i].end,
+                    (unsigned long long)hash);
+        }
+        if (!s_extent_count) fprintf(f_dispatch, "  { 0, 0, 0, 0 },\n");
+        fprintf(f_dispatch, "};\nstatic RecompModuleState s_state[%d];\n",
+                s_extent_count ? s_extent_count : 1);
+        qsort(s_resume, (size_t)s_resume_count, sizeof *s_resume, module_resume_compare);
+        int resume_count = 0;
+        for (int i = 0; i < s_resume_count; i++)
+            if (!resume_count || s_resume[resume_count - 1].pc != s_resume[i].pc)
+                s_resume[resume_count++] = s_resume[i];
+        fprintf(f_dispatch, "static const RecompModuleResume s_resume[] = {\n");
+        for (int i = 0; i < resume_count; i++)
+            fprintf(f_dispatch, "  { 0x%06Xu, %sbody_%06X, %d },\n",
+                    s_resume[i].pc, s_fn, s_resume[i].owner, s_resume[i].body);
+        if (!resume_count) fprintf(f_dispatch, "  { 0, 0, 0 },\n");
+        fprintf(f_dispatch, "};\nconst RecompModule %smodule = {\n"
+                "  \"%s\", 0x%06Xu, 0x%06Xu, s_bodies, s_state, %du, s_resume, %du\n};\n",
+                s_fn, s_fn, s_module_base, s_module_size, s_extent_count, resume_count);
+        printf("[Codegen] Module: %d bodies, %d resume points\n", s_extent_count, resume_count);
+        if (s_module_code_map) {
+            /* Release audit: every compiled instruction's original bytes,
+             * image-relative, in the shared decoded-instruction format. */
+            FILE *map = m68k_fopen(s_module_code_map, "w");
+            if (!map) { fprintf(stderr, "codegen: cannot open %s\n", s_module_code_map); return false; }
+            fprintf(map, "# Genesis decoded instruction bytes v1; original_size=%u\n", s_module_size);
+            for (int i = 0; i < resume_count; i++) {
+                M68KInstr in;
+                if (!m68k_decode(rom, s_resume[i].pc, &in)) continue;
+                fprintf(map, "rom %06X ", s_resume[i].pc - s_module_base);
+                for (int w = 0; w < in.word_count; w++) fprintf(map, "%04X", (unsigned)in.words[w]);
+                fputc('\n', map);
+            }
+            if (fclose(map) != 0) return false;
+        }
+        free(s_resume);
+        s_resume = NULL;
+        s_resume_count = s_resume_capacity = 0;
+        free(entry_owners);
+        free(s_candidate_owners);
+        s_candidate_owners = NULL;
+        s_candidate_owner_count = 0;
+        addrset_free(&hard_boundaries);
+        addrset_free(&all_funcs);
+        module_extent_reset();
+        if (fclose(f_dispatch) != 0) return false;
+        return true;
     }
 
     /* Dispatch table */

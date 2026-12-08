@@ -44,6 +44,43 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
  * vs the disasm label set). NULL (default) disables the dump. */
 void codegen_set_dump_functions_path(const char *path);
 
+/* Module mode, for program images loaded at run time at a fixed address
+ * (disc programs, RAM-resident system programs, a BIOS). Off by default;
+ * when off, output is unchanged. When on:
+ *   - every function is <symbol_prefix>func_XXXXXX, a thin wrapper around its
+ *     canonical body <symbol_prefix>func_body_XXXXXX(uint32_t entry), which
+ *     can be entered at ANY of its instructions (resume points);
+ *   - each body starts with GEN_MODULE_ENTER(body_index, entry) and each
+ *     instruction with GEN_MODULE_STEP(pc). Exceptions, RTE, RTR and STOP use
+ *     GEN_MODULE_EXCEPTION(vector, return_pc, cycles), GEN_MODULE_RTE(),
+ *     GEN_MODULE_RESUME() and GEN_MODULE_STOP(sr, next_pc): the consumer runs
+ *     them at its own top level, never nested;
+ *   - returns follow the guest stack: RTS is GEN_MODULE_RTS() (pop the guest
+ *     return address into PC); every JSR/BSR pushes, calls and then runs
+ *     GEN_MODULE_RETURNED(return_pc), which continues only when the guest
+ *     returned exactly there (a rewritten, replaced or skipped return slot
+ *     leaves for the consumer's top level at the real PC); linear flow into
+ *     an instruction the body does not hold is GEN_MODULE_CONTINUE(pc);
+ *   - the decls header includes recomp_module.h (record types; the consumer
+ *     supplies recomp_module_runtime.h with the hooks and the call
+ *     machinery: recomp_call_func, recomp_call_addr, call_by_address ...);
+ *   - part00 does not define g_split_sp_popped; the dispatch file defines
+ *     only const RecompModule <symbol_prefix>func_module: bodies with their
+ *     guarded extent and FNV-1a 64, mutable per-body state, and the sorted
+ *     resume table (pc, body, body index);
+ *   - `parts` body TUs are written (1..GENESIS_SPLIT_PART_COUNT);
+ *   - cycles pace exactly like the consumer's counted floor: a call is
+ *     charged before its callee runs (a callee may be abandoned), and untaken
+ *     Bcc, DBcc fall-through, Scc and register-count shifts charge their
+ *     data-dependent costs.
+ * base/size bound the image: only functions inside it are discovered, walked
+ * or called directly; anything else is reached through recomp_call_addr. */
+void codegen_set_module(const char *symbol_prefix, uint32_t base, uint32_t size,
+                        int parts);
+/* Module mode: also write the release-audit code map (every compiled
+ * instruction's image offset and original words) to path. */
+void codegen_set_module_code_map(const char *path);
+
 /* Emit one straight-line instruction's native C semantics for an explicit-PC
  * step backend. The caller supplies CPU register/memory bindings and accounts
  * for cycles/PC. This shares the established

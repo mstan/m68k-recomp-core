@@ -35,6 +35,10 @@ void function_finder_run(const GenesisRom *rom, FunctionList *list,
                          const GameConfig *cfg, const char *diagnostics_dir);
 void function_list_free(FunctionList *list);
 
+/* Restrict discovery to [begin, end). The default is the whole cartridge
+ * address space ($000000-$7FFFFF), which keeps cartridge output unchanged. */
+void function_finder_set_bounds(uint32_t begin, uint32_t end);
+
 /* True if the routine at `start` unconditionally pops its own return address
  * off the stack at entry (Obj_WaitOffscreen idiom). The code generator uses
  * this to emit `jsr`/`bsr` to such a routine as a non-returning tail transfer

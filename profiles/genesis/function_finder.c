@@ -529,9 +529,15 @@ static void push_addr(uint32_t addr) {
  * (jt_enumerate, bra-ladder, the CFG walk). NULL => no gating. */
 static const GameConfig *s_ff_cfg = NULL;
 
+static uint32_t s_bound_begin = 0, s_bound_end = GENESIS_ROM_MAX_SIZE;
+void function_finder_set_bounds(uint32_t begin, uint32_t end) {
+    s_bound_begin = begin;
+    s_bound_end = end;
+}
+
 static void add_function_impl(FunctionList *list, uint32_t addr, bool queue,
                               uint32_t evidence) {
-    if (addr >= GENESIS_ROM_MAX_SIZE) return;
+    if (addr < s_bound_begin || addr >= s_bound_end) return;
     /* Data-gate: when a code-address oracle is loaded, never register a target
      * the disasm assembles as DATA (or a mid-instruction address). Explicit
      * seeds — vectors and game.toml extras/discovery labels — are instruction

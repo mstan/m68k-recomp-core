@@ -5117,25 +5117,31 @@ static bool codegen_emit_impl(const GenesisRom *rom, const FunctionList *funcs,
                     s_module_symbol, all_funcs.addrs[i]);
         }
         fprintf(f_dispatch, "typedef void (*ModuleResume)(uint32_t);\n"
-                            "typedef struct { uint32_t offset; ModuleResume fn; } ModuleEntry;\n"
+                            "typedef struct { uint32_t offset; ModuleResume fn; unsigned size; } ModuleEntry;\n"
                             "static const ModuleEntry entries[] = {\n");
-        for (int i = 0; i < resume_map.count; i++)
-            fprintf(f_dispatch, "  {0x%06Xu, %s_resume_%06X},\n",
-                    resume_map.items[i].addr, s_module_symbol, resume_map.items[i].owner);
-        fprintf(f_dispatch, "  {0, NULL}\n};\n"
-                            "static ModuleResume find(uint32_t offset) {\n"
+        for (int i = 0; i < resume_map.count; i++) {
+            M68KInstr instruction;
+            unsigned size=m68k_decode(rom,resume_map.items[i].addr,&instruction)?instruction.byte_length:0;
+            fprintf(f_dispatch, "  {0x%06Xu, %s_resume_%06X, %uu},\n",
+                    resume_map.items[i].addr, s_module_symbol, resume_map.items[i].owner,size);
+        }
+        fprintf(f_dispatch, "  {0, NULL, 0}\n};\n"
+                            "static const ModuleEntry *find(uint32_t offset) {\n"
                             "  unsigned lo = 0, hi = %du;\n"
                             "  while (lo < hi) { unsigned mid = lo + (hi-lo)/2;\n"
                             "    if (entries[mid].offset < offset) lo = mid+1; else hi = mid; }\n"
-                            "  return lo < %du && entries[lo].offset == offset ? entries[lo].fn : NULL;\n"
+                            "  return lo < %du && entries[lo].offset == offset ? &entries[lo] : NULL;\n"
                             "}\n"
                             "int %s_has_offset(uint32_t offset) { return find(offset) != NULL; }\n"
+                            "unsigned %s_instruction_size(uint32_t offset) {\n"
+                            "  const ModuleEntry *entry = find(offset); return entry ? entry->size : 0;\n"
+                            "}\n"
                             "int %s_dispatch(uint32_t base, uint32_t offset) {\n"
-                            "  ModuleResume fn = find(offset); if (!fn) return 0;\n"
+                            "  const ModuleEntry *entry = find(offset); if (!entry) return 0;\n"
                             "  uint32_t saved = %s_base; %s_base = base;\n"
-                            "  fn(offset); %s_base = saved; g_call_was_hybrid = 0; return 1;\n"
+                            "  entry->fn(offset); %s_base = saved; g_call_was_hybrid = 0; return 1;\n"
                             "}\n",
-                resume_map.count, resume_map.count, s_module_symbol, s_module_symbol,
+                resume_map.count, resume_map.count, s_module_symbol, s_module_symbol, s_module_symbol,
                 s_module_symbol, s_module_symbol, s_module_symbol);
         goto dispatch_emitted;
     }
@@ -5249,7 +5255,8 @@ static bool codegen_emit_impl(const GenesisRom *rom, const FunctionList *funcs,
         "    }\n"
         "    if (!game_dispatch_override(addr)) {\n"
         "        genesis_log_dispatch_miss(addr);\n"
-        "        g_call_was_hybrid = 1; /* failed/nested hybrid: legacy unwind */\n"
+        "        fprintf(stderr, \"unhandled CD-i dispatch at $%%06X; callee was not executed\\n\", addr & 0xFFFFFFu);\n"
+        "        exit(2);\n"
         "    }\n"
         "    /* A handled hybrid owns the flag: reaching its outer stop PC makes\n"
         "     * guest A7 authoritative; early native re-entry remains flat. */\n"
