@@ -1220,6 +1220,23 @@ static void emit_split_tail_call_expr(FILE *f, const char *indent,
     }
 }
 
+/* The `default:` arm of an indexed-JMP switch (cases (a) and (b)). In a function that tracks a split stack
+ * delta, the delta is carried into the dispatched target before hybrid_jmp_interpret, as emit_split_tail_call does;
+ * otherwise the line is emitted exactly as before. */
+static void emit_hybrid_jmp_default(FILE *f, uint32_t base, uint16_t ext, int xreg, bool carry_sp_adjust) {
+    if (carry_sp_adjust) {
+        fprintf(f, "    default:\n");
+        fprintf(f, "      { g_split_sp_popped += _sp_popped; _sp_popped = 0;\n");
+        fprintf(f, "        hybrid_jmp_interpret(0x%08Xu + "
+                "m68k_brief_index_value(0x%04Xu, g_cpu.D[%d], g_cpu.A[%d])); return; }\n",
+                base, ext, xreg, xreg);
+    } else {
+        fprintf(f, "    default: hybrid_jmp_interpret(0x%08Xu + "
+                "m68k_brief_index_value(0x%04Xu, g_cpu.D[%d], g_cpu.A[%d])); return;\n",
+                base, ext, xreg, xreg);
+    }
+}
+
 /* func_is_known — binary search in s_all_func_addrs for a JSR target. */
 static bool func_is_known(uint32_t addr) {
     if (!s_all_func_addrs || s_all_func_count == 0) return false;
@@ -2604,9 +2621,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
                     seen_offsets[seen_count++] = off;
                     fprintf(f, "    case %d: goto label_%06X;\n", off, pc_targets[t]);
                 } }
-                fprintf(f, "    default: hybrid_jmp_interpret(0x%08Xu + "
-                        "m68k_brief_index_value(0x%04Xu, g_cpu.D[%d], g_cpu.A[%d])); return;\n",
-                        base, ext, xreg, xreg);
+                emit_hybrid_jmp_default(f, base, ext, xreg, *has_sp_adjust != 0);
                 fprintf(f, "  }\n");
             } else if (not_ >= 1) {
                 /* Case (b): offset-table dispatch — `dc.w (target - base)`
@@ -2630,9 +2645,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
                     fprintf(f, "    case %d: goto label_%06X;\n",
                             ot_offsets[t], ot_targets[t]);
                 } }
-                fprintf(f, "    default: hybrid_jmp_interpret(0x%08Xu + "
-                        "m68k_brief_index_value(0x%04Xu, g_cpu.D[%d], g_cpu.A[%d])); return;\n",
-                        base, ext, xreg, xreg);
+                emit_hybrid_jmp_default(f, base, ext, xreg, *has_sp_adjust != 0);
                 fprintf(f, "  }\n");
             } else {
                 /* Case (c): nothing recognised — fall back to runtime dispatch. */
@@ -2641,10 +2654,21 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
                 fprintf(f, "  /* JMP table at $%06X: interpret handler at base $%06X + %s[%d] */\n",
                         instr->addr, base, xr + 6 /* skip "g_cpu." */, xreg);
                 emit_cycle_accounting(f, "  ", estimate_cycles(instr));
-                fprintf(f, "  hybrid_jmp_interpret(0x%08Xu + "
-                        "m68k_brief_index_value(0x%04Xu, g_cpu.D[%d], g_cpu.A[%d]));\n",
-                        base, ext, xreg, xreg);
-                fprintf(f, "  return;\n");
+                if (*has_sp_adjust) {
+                    /* Carry the split stack delta into the dispatched target, as
+                     * emit_split_tail_call does for static tails. */
+                    fprintf(f, "  { g_split_sp_popped += _sp_popped; _sp_popped = 0;\n");
+                    fprintf(f, "    hybrid_jmp_interpret(0x%08Xu + "
+                            "m68k_brief_index_value(0x%04Xu, g_cpu.D[%d], g_cpu.A[%d]));\n",
+                            base, ext, xreg, xreg);
+                    fprintf(f, "    return;\n");
+                    fprintf(f, "  }\n");
+                } else {
+                    fprintf(f, "  hybrid_jmp_interpret(0x%08Xu + "
+                            "m68k_brief_index_value(0x%04Xu, g_cpu.D[%d], g_cpu.A[%d]));\n",
+                            base, ext, xreg, xreg);
+                    fprintf(f, "  return;\n");
+                }
             }
         } else {
             audit_record(instr->addr, func_addr, 0,
