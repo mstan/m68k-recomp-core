@@ -56,6 +56,10 @@ static int s_jt_bounded_promotions    = 0;  /* explicit abs-table entries >64 */
 static int s_jt_jsr_word_tables       = 0;  /* word-offset jsr tables found    */
 static int s_jt_runtime_promotions    = 0;  /* targets added via runtime oracle */
 static int s_function_pointer_edges   = 0;  /* configured helper edges matched  */
+/* [[trap_inline]]: TRAP sites whose inline bytes were skipped, and speculative
+ * (non-code_addrs) paths stopped at an out-of-range selector. */
+static int s_trap_inline_skips        = 0;
+static int s_trap_inline_bad_spec     = 0;
 
 /* Per-site record for every dispatch we couldn't enumerate. Dumped to
  * <diagnostics_dir>/<prefix>.unresolved_jumptables.log so the user can grep
@@ -667,6 +671,28 @@ bool function_finder_trap_handler(const GenesisRom *rom, unsigned trap_num,
     return true;
 }
 
+bool function_finder_trap_inline_len(const GenesisRom *rom, const GameConfig *cfg,
+                                     uint32_t pc, unsigned vec, uint32_t *len_out,
+                                     uint32_t *selector_out) {
+    *len_out = 0;
+    if (selector_out) *selector_out = 0;
+    if (!cfg || vec > 15u || !cfg->trap_inline[vec].present) return true;
+    const TrapInlineCfg *ti = &cfg->trap_inline[vec];
+    if (!ti->has_selector) {
+        *len_out = ti->bytes;
+        return true;
+    }
+    if ((uint64_t)pc + 4u > rom->rom_size) {
+        if (selector_out) *selector_out = 0xFFFFFFFFu;
+        return false;
+    }
+    uint32_t sel = rom_read16(rom, pc + 2u);
+    if (selector_out) *selector_out = sel;
+    if ((int)sel >= ti->selector_count) return false;
+    *len_out = ti->selector_bytes[sel];
+    return true;
+}
+
 bool function_finder_pops_return_unconditionally(const GenesisRom *rom, uint32_t start) {
     return m68k_return_capture_is_unconditional(rom, start);
 }
@@ -687,6 +713,8 @@ void function_finder_run(const GenesisRom *rom, FunctionList *list,
     s_jt_twostep_tables   = 0;
     s_jt_bounded_promotions = 0;
     s_function_pointer_edges = 0;
+    s_trap_inline_skips = 0;
+    s_trap_inline_bad_spec = 0;
     /* Reuse the unresolved-site buffer across runs but reset its
      * logical length. Capacity is preserved so the next run avoids
      * re-allocating from scratch. */
@@ -784,12 +812,36 @@ void function_finder_run(const GenesisRom *rom, FunctionList *list,
             /* TRAP #n transfers to its vector's handler, which RTEs back to
              * the next instruction — a call edge. The code generator calls
              * the handler directly, so it must be a discovered function. */
+            uint32_t trap_skip = 0;
             if (instr.mnemonic == MN_TRAP) {
                 uint32_t trap_handler;
                 if (function_finder_trap_handler(rom, (unsigned)instr.imm32,
                                                  &trap_handler)
                         && !game_config_is_blacklisted(cfg, trap_handler))
                     add_function(list, trap_handler);
+                /* [[trap_inline]]: the handler advances the stacked PC past
+                 * inline argument bytes, so execution resumes at
+                 * TRAP+2+len. Never decode those bytes as instructions. */
+                uint32_t sel;
+                if (!function_finder_trap_inline_len(rom, cfg, pc,
+                        (unsigned)(instr.imm32 & 0xF), &trap_skip, &sel)) {
+                    /* Fatal only at an address code_addrs_file lists:
+                     * without that file every address counts as known
+                     * code, so a speculative path could not be told
+                     * apart. */
+                    if (cfg->code_addr_count > 0 &&
+                            game_config_is_known_code(cfg, pc)) {
+                        fprintf(stderr, "[FunctionFinder] FATAL: TRAP #%u at $%06X: "
+                                "inline selector $%04X out of range for [[trap_inline]] "
+                                "(selector_bytes has %d entries)\n",
+                                (unsigned)(instr.imm32 & 0xF), pc, sel,
+                                cfg->trap_inline[instr.imm32 & 0xF].selector_count);
+                        exit(1);
+                    }
+                    s_trap_inline_bad_spec++;
+                    break;  /* speculative path: stop; codegen emits an abort */
+                }
+                if (trap_skip) s_trap_inline_skips++;
             }
 
             /* JSR (d8,PC,Dn.W) — a computed CALL into a bra-ladder (the Sonic
@@ -1033,7 +1085,7 @@ void function_finder_run(const GenesisRom *rom, FunctionList *list,
 
             prev_instr = instr;
             have_prev = true;
-            pc += instr.byte_length;
+            pc += instr.byte_length + trap_skip;
         }
     }
     }
@@ -1041,6 +1093,10 @@ void function_finder_run(const GenesisRom *rom, FunctionList *list,
     qsort(list->entries, (size_t)list->count, sizeof(FunctionEntry),
           cmp_function_entry);
     printf("[FunctionFinder] %d functions found\n", list->count);
+    if (cfg && cfg->trap_inline_count)
+        printf("[FunctionFinder] trap_inline: %d TRAP scans skipped inline bytes; "
+               "%d speculative paths stopped at a bad selector\n",
+               s_trap_inline_skips, s_trap_inline_bad_spec);
     {
         int raw_count = (cfg ? cfg->extra_func_count + cfg->late_extra_func_count : 0);
         uint32_t *roots = raw_count
